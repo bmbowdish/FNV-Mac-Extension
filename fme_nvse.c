@@ -80,11 +80,12 @@ static double num(const FMEArg *a) {
 #define D2R (M_PI / 180.0)
 MATH1(c_exp, exp(x))
 MATH1(c_log10, log10(x))
-MATH1(c_floor, floor(x)) MATH1(c_ceil, ceil(x)) MATH1(c_sinh, sinh(x)) MATH1(c_cosh, cosh(x)) MATH1(c_tanh, tanh(x))
-    MATH1(c_dsin, sin(x *D2R)) MATH1(c_dcos, cos(x *D2R)) MATH1(c_dtan, tan(x *D2R)) MATH1(c_dasin, asin(x) / D2R)
-        MATH1(c_dacos, acos(x) / D2R) MATH1(c_datan, atan(x) / D2R) MATH1(c_dsinh, sinh(x *D2R))
-            MATH1(c_dcosh, cosh(x *D2R)) MATH1(c_dtanh, tanh(x *D2R)) MATH2(c_pow, pow(x, y))
-                MATH2(c_fmod, y != 0 ? x - y * floor(x / y) : 0) MATH2(c_atan2, atan2(x, y))
+MATH1(c_floor, floor(x))
+MATH1(c_ceil, ceil(x)) MATH1(c_sinh, sinh(x)) MATH1(c_cosh, cosh(x)) MATH1(c_tanh, tanh(x)) MATH1(c_dsin, sin(x *D2R))
+    MATH1(c_dcos, cos(x *D2R)) MATH1(c_dtan, tan(x *D2R)) MATH1(c_dasin, asin(x) / D2R) MATH1(c_dacos, acos(x) / D2R)
+        MATH1(c_datan, atan(x) / D2R) MATH1(c_dsinh, sinh(x *D2R)) MATH1(c_dcosh, cosh(x *D2R))
+            MATH1(c_dtanh, tanh(x *D2R)) MATH2(c_pow, pow(x, y)) MATH2(c_fmod, y != 0 ? x - y * floor(x / y) : 0)
+                MATH2(c_atan2, atan2(x, y))
                     MATH2(c_datan2, atan2(x, y) / D2R) static int c_rand(const FMECall *c, double *r) {
     ARGS(2);
     double lo = num(&a[0]), hi = num(&a[1]);
@@ -102,7 +103,8 @@ MATH1(c_floor, floor(x)) MATH1(c_ceil, ceil(x)) MATH1(c_sinh, sinh(x)) MATH1(c_c
     }
 BITS2(c_lshift, y < 32 ? x << y : 0)
 BITS2(c_rshift, y < 32 ? x >> y : 0)
-BITS2(c_and, x &y) BITS2(c_or, x | y) BITS2(c_xor, x ^ y) BITS2(c_clearbit, y < 32 ? x & ~(1u << y) : x)
+BITS2(c_and, x &y)
+BITS2(c_or, x | y) BITS2(c_xor, x ^ y) BITS2(c_clearbit, y < 32 ? x & ~(1u << y) : x)
     BITS2(c_setbit, y < 32 ? x | (1u << y) : x) static int c_not(const FMECall *c, double *r) {
     ARGS(1);
     *r = (double)(uint32_t)~(uint32_t)(int64_t)num(&a[0]);
@@ -524,7 +526,7 @@ void fme_nvse_init(void) {
                 inert++;
                 if (getenv("FME_LIST_INERT")) fx->log("inert NVSE command: %s", d->name);
             }
-            static const char *own[] = {"Let",      "while", "loop", "ForEach",
+            static const char *own[] = {"Let",      "while", "loop", "ForEach", "ForEachAlt",
                                         "continue", "break", "Call", "testexpr"};   // kind 3 ones it parses
             int mine = d->kind == 1;
             for (size_t k = 0; k < sizeof own / sizeof own[0]; k++)

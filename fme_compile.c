@@ -945,9 +945,16 @@ static int compile_line(uint32_t lb, uint32_t sb, uint16_t op, int expr_cmd) {
             whiles[nwhiles].sb = sb;
             whiles[nwhiles++].at = rds32(sb + SB_OUTOFF) + 4;
         }
+    } else if (!strcasecmp(nm, "ForEachAlt")) {   // the array, then one or two variables
+        put32(&x, &o, 0);
+        args_expr(&x, &o, 0, 3);
+        if (nwhiles < 32) {
+            whiles[nwhiles].sb = sb;
+            whiles[nwhiles++].at = rds32(sb + SB_OUTOFF) + 4;
+        }
     } else if (!strcasecmp(nm, "loop")) {
         if (!nwhiles || whiles[nwhiles - 1].sb != sb)
-            error(&x, "loop without while or ForEach%s", "");
+            error(&x, "loop without while, ForEach or ForEachAlt%s", "");
         else {
             nwhiles--;
             wrs32(rds32(sb + SB_OUT) + whiles[nwhiles].at, rds32(sb + SB_OUTOFF) + 4);

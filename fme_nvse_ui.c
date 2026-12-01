@@ -166,6 +166,164 @@ static int c_setuistringex(const FMECall *c, double *r) {
     return 1;
 }
 
+// a tile's own value by trait name (0: it has none)
+static uint32_t tile_value(uint32_t tile, const char *trait_name) {
+    uint32_t g = gstrdup(trait_name), trait = fx->call(FNV_TILE_TRAIT, 1, &g);
+    gfree(g);
+    return trait == 0x80000000u ? 0 : fx->call_this(FNV_TILE_VALUE, tile, 1, &trait);
+}
+// GetUIFloatInherited "Menu/child/.../trait" [leave the menu's own tile out]: for x, y and depth, the trait summed
+// down the path (each tile on the way that has "locus" set adds its own); for systemcolor, the last one set on the
+// way; any other trait as GetUIFloatAlt. -999 when the path leads nowhere.
+static int c_getuifloatinherited(const FMECall *c, double *r) {
+    A(2) *r = -999;
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", a[0].s);
+    char *parts[32];
+    int n = 0;
+    for (char *save = NULL, *p = strtok_r(buf, "/\\", &save); p && n < 32; p = strtok_r(NULL, "/\\", &save))
+        parts[n++] = p;
+    uint32_t im = rds32(FNV_INTERFACE), root = im ? rds32(im + 0x9c) : 0,
+             menu = root && n ? child_of(root, parts[0]) : 0;
+    if (!menu || n < 2) return 1;
+    const char *trait = parts[n - 1];
+    int pos = !strcasecmp(trait, "x") || !strcasecmp(trait, "y") || !strcasecmp(trait, "depth");
+    int color = !strcasecmp(trait, "systemcolor");
+    if (!pos && !color) {
+        uint32_t v = ui_value(a[0].s, 0);
+        if (v) *r = rdsf(v + 8);
+    } else {
+        uint32_t tile = menu;
+        float sum = 0;
+        for (int i = 1; i < n - 1; i++) {
+            if (!a[1].u || tile != menu) {
+                uint32_t own = tile_value(tile, trait);
+                if (pos) {
+                    uint32_t locus = tile_value(tile, "locus");
+                    if (locus && rdsf(locus + 8) != 0 && own) sum += rdsf(own + 8);
+                } else if (own) {
+                    sum = rdsf(own + 8);
+                }
+            }
+            tile = child_of(tile, parts[i]);
+            if (!tile) return 1;
+        }
+        uint32_t last = tile_value(tile, trait);
+        if (last) sum = pos ? sum + rdsf(last + 8) : rdsf(last + 8);
+        *r = sum;
+    }
+    if (fx->is_console()) fx->console_print("GetUIFloatInherited >> %.4f", *r);
+    return 1;
+}
+// SortUIListBox "path of the list" "keys[$destination[$increment]]": the list's entries put in order by moving them.
+// keys: trait names separated by commas, each with optional marks in this order: "-" backwards, "#" a text value read
+// as a number, "@" an item's name without its count "(5)" and its "+". An entry counts when its "listindex" is 0 or
+// more and it has every key trait. In the new order each entry's destination trait (default "_y") is set to the sum
+// of the increment traits (default "height") of the entries before it.
+enum { SORT_BACKWARDS = 1, SORT_ITEM_NAME = 2, SORT_AS_NUMBER = 4, SORT_KEYS = 8 };
+typedef struct {
+    uint32_t tile;
+    int order;   // where it was: entries that compare equal keep their order
+    struct {
+        int is_number;
+        float n;
+        char s[160];
+    } v[SORT_KEYS];
+} SortEntry;
+static int sort_nkeys, sort_flags[SORT_KEYS];
+static int sort_compare(const void *pa, const void *pb) {
+    const SortEntry *x = pa, *y = pb;
+    for (int k = 0; k < sort_nkeys; k++) {
+        if (x->v[k].is_number != y->v[k].is_number) break;   // NVSE: not before one another
+        float cmp = x->v[k].is_number ? x->v[k].n - y->v[k].n : (float)strcmp(x->v[k].s, y->v[k].s);
+        if (sort_flags[k] & SORT_BACKWARDS) cmp = -cmp;
+        if (cmp < 0) return -1;
+        if (cmp > 0) return 1;
+    }
+    return x->order - y->order;
+}
+static void item_name_only(char *s) {
+    size_t l = strlen(s);
+    if (l > 1 && s[l - 1] == ')') {   // "9mm Pistol (5)" -> "9mm Pistol"
+        size_t i = l - 1;
+        int digits = 0;
+        while (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9') {
+            i--;
+            digits++;
+        }
+        if (digits && i > 0 && s[i - 1] == '(') {
+            i--;
+            while (i > 0 && s[i - 1] == ' ')
+                i--;
+            s[i] = 0;
+        }
+    }
+    l = strlen(s);
+    if (l > 1 && s[l - 1] == '+') s[l - 1] = 0;
+}
+static int c_sortuilistbox(const FMECall *c, double *r) {
+    A(2) char spec[512], *keys = spec, *dest = "_y", *step = "height";
+    snprintf(spec, sizeof spec, "%s", a[1].s);
+    char *dollar = strchr(spec, '$');
+    if (dollar) {
+        *dollar = 0;
+        if (dollar[1]) dest = dollar + 1;
+        char *second = strchr(dollar + 1, '$');
+        if (second) {
+            *second = 0;
+            if (second[1]) step = second + 1;
+        }
+    }
+    char *names[SORT_KEYS];
+    sort_nkeys = 0;
+    for (char *save = NULL, *k = strtok_r(keys, ",", &save); k && sort_nkeys < SORT_KEYS;
+         k = strtok_r(NULL, ",", &save)) {
+        int f = 0;
+        if (*k == '-') f |= SORT_BACKWARDS, k++;
+        if (*k == '#') f |= SORT_AS_NUMBER, k++;
+        if (*k == '@') f |= SORT_ITEM_NAME, k++;
+        sort_flags[sort_nkeys] = f;
+        names[sort_nkeys++] = k;
+    }
+    uint32_t list = fme_ui_tile(a[0].s);
+    if (!list) return 1;
+    SortEntry *e = NULL;
+    int n = 0, cap = 0;
+    for (uint32_t node = rds32(list + 4); node; node = rds32(node)) {
+        uint32_t tile = rds32(node + 8), index = tile ? tile_value(tile, "listindex") : 0;
+        if (!index || rdsf(index + 8) < 0) continue;
+        if (n == cap) e = realloc(e, sizeof *e * (size_t)(cap = cap ? cap * 2 : 64));
+        SortEntry *x = &e[n];
+        memset(x, 0, sizeof *x);
+        x->tile = tile;
+        x->order = n;
+        int has_all = 1;
+        for (int k = 0; k < sort_nkeys && has_all; k++) {
+            uint32_t v = tile_value(tile, names[k]), text = v ? rds32(v + 0xc) : 0;
+            if (!v) {
+                has_all = 0;   // a scroll bar and the like
+            } else if (text && !(sort_flags[k] & SORT_AS_NUMBER)) {
+                snprintf(x->v[k].s, sizeof x->v[k].s, "%s", (const char *)gp(text));
+                if (sort_flags[k] & SORT_ITEM_NAME) item_name_only(x->v[k].s);
+            } else {
+                x->v[k].is_number = 1;
+                x->v[k].n = text ? (float)atof((const char *)gp(text)) : rdsf(v + 8);
+            }
+        }
+        if (has_all) n++;
+    }
+    if (n) qsort(e, (size_t)n, sizeof *e, sort_compare);
+    float at = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t inc = tile_value(e[i].tile, step), to = inc ? tile_value(e[i].tile, dest) : 0;
+        if (!to) continue;
+        set_float(to, at);
+        at += rdsf(inc + 8);
+    }
+    free(e);
+    return 1;
+}
+
 static int c_crosshair(const FMECall *c, double *r) {
     (void)c;
     uint32_t im = rds32(FNV_INTERFACE);
@@ -208,10 +366,20 @@ FMEExecute nvse_ui_lookup(const char *name) {
         const char *n;
         FMEExecute f;
     } t[] = {
-        {"GetUIFloat", c_getuifloat},      {"SetUIFloat", c_setuifloat},        {"ModUIFloat", c_moduifloat},
-        {"SetUIString", c_setuistring},    {"SetUIStringEx", c_setuistringex},  {"GetUIFloatAlt", c_getuifloat},
-        {"SetUIFloatAlt", c_setuifloat},   {"SetUIStringAlt", c_setuistringex}, {"GetCrosshairRef", c_crosshair},
-        {"GetDebugSelection", c_debugsel}, {"IsPlayerSwimming", c_swimming},    {"PickOneOf", c_pickoneof},
+        {"GetUIFloat", c_getuifloat},
+        {"SetUIFloat", c_setuifloat},
+        {"ModUIFloat", c_moduifloat},
+        {"SetUIString", c_setuistring},
+        {"SetUIStringEx", c_setuistringex},
+        {"GetUIFloatAlt", c_getuifloat},
+        {"GetUIFloatInherited", c_getuifloatinherited},
+        {"SortUIListBox", c_sortuilistbox},
+        {"SetUIFloatAlt", c_setuifloat},
+        {"SetUIStringAlt", c_setuistringex},
+        {"GetCrosshairRef", c_crosshair},
+        {"GetDebugSelection", c_debugsel},
+        {"IsPlayerSwimming", c_swimming},
+        {"PickOneOf", c_pickoneof},
     };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
         if (!strcmp(t[i].n, name)) return t[i].f;

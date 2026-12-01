@@ -1165,7 +1165,9 @@ typedef struct {
     int fe;
     uint32_t src, idx, itvar, itarr;
     char *str;
-} Loop;   // fe: 1 over an array's copy (src), 2 over a string's characters
+    uint32_t keyvar;   // ForEachAlt: the variables the value and the key go into (0: none), and their types
+    uint8_t valtype, keytype;
+} Loop;   // fe: 1 over an array's copy (src), 2 over a string's characters, 3 ForEachAlt over an array's copy
 static Loop loops[64];
 static int nloops;
 static void if_note(const FMECall *c, Loop *l) {
@@ -1217,6 +1219,35 @@ static int c_while(const FMECall *c, double *r) {
 // character); 0 when there are no more
 static int fe_step(const FMECall *c, Loop *l) {
     Ctx x = ctx_of(c);
+    if (l->fe == 3) {   // ForEachAlt: the value and the key straight into variables
+        Arr *ar = fme_arr(l->src);
+        if (!ar || l->idx >= ar->n) return 0;
+        const ArrEl *el = &ar->el[l->idx++];
+        if (l->keyvar) {
+            EV t = {.t = T_VAR, .var = l->keyvar, .vt = l->keytype};
+            assign(&x, &t, el->key.type == V_STR ? ev_str(el->key.s) : ev_num(el->key.n));
+        }
+        if (l->itvar) {
+            // the variable has to be of the value's kind (a number into a float or an integer, a string, an array,
+            // a form into a ref): otherwise NVSE reports it and the loop ends
+            int ok = el->v.type == V_NUM    ? l->valtype <= 1
+                     : el->v.type == V_STR  ? l->valtype == 2
+                     : el->v.type == V_ARR  ? l->valtype == 3
+                     : el->v.type == V_FORM ? l->valtype == 4
+                                            : 0;
+            if (!ok) {
+                fail(&x, "ForEachAlt: the value variable isn't of the kind of the array's values");
+                return 0;
+            }
+            EV t = {.t = T_VAR, .var = l->itvar, .vt = l->valtype};
+            assign(&x, &t,
+                   el->v.type == V_STR    ? ev_str(el->v.s)
+                   : el->v.type == V_ARR  ? ev_arr(el->v.arr)
+                   : el->v.type == V_FORM ? ev_form(el->v.form)
+                                          : ev_num(el->v.n));
+        }
+        return 1;
+    }
     if (l->fe == 1) {
         Arr *ar = fme_arr(l->src);
         if (!ar || l->idx >= ar->n) return 0;
@@ -1239,7 +1270,7 @@ static int fe_step(const FMECall *c, Loop *l) {
     return 1;
 }
 static void fe_done(Loop *l) {
-    if (l->fe == 1) fme_arr_destroy(l->src);
+    if (l->fe == 1 || l->fe == 3) fme_arr_destroy(l->src);
     free(l->str);
     l->str = NULL;
     l->fe = 0;
@@ -1953,6 +1984,18 @@ static uint32_t form_or_lambda(uint32_t id) {
     }
     return fx->lookup_form(id);
 }
+// scripts CompileScript made from files: they are no forms of the game's, so they are found here by the id they got
+#define FILE_SCRIPT_ID 0xFD000000u
+static struct {
+    char path[256];
+    uint32_t script;
+} file_scripts[256];
+static int nfile_scripts;
+static uint32_t file_script(uint32_t id) {
+    for (int i = 0; i < nfile_scripts; i++)
+        if (file_scripts[i].script && FORM_ID(file_scripts[i].script) == id) return file_scripts[i].script;
+    return 0;
+}
 static uint32_t script_of(uint32_t id, uint32_t *locals) {
     *locals = 0;
     if ((id & 0xFF000000u) == LAMBDA_ID) {
@@ -1961,6 +2004,7 @@ static uint32_t script_of(uint32_t id, uint32_t *locals) {
         *locals = lambdas[i].locals;
         return lambdas[i].script;
     }
+    if ((id & 0xFF000000u) == FILE_SCRIPT_ID) return file_script(id);
     uint32_t f = id ? fx->lookup_form(id) : 0;
     return f && FORM_TYPE(f) == FT_SCPT ? f : 0;
 }
@@ -3760,6 +3804,202 @@ const char *fme_current_event(void) {
     return event_depth > 0 && event_depth <= 32 ? event_stack[event_depth - 1] : "";
 }
 
+// ForEachAlt array valueVariable [keyVariable]: as ForEach, but the element's value and key go straight into
+// variables. With one variable and a map as the source, that variable gets the keys. The line holds the offset past
+// its loop and then its arguments.
+static int c_foreachalt(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t d = rds32(c->opcode_offset_ptr);
+    uint32_t end;
+    memcpy(&end, gp(c->script_data + d), 4);
+    while (nloops && loops[nloops - 1].locals == c->locals && loops[nloops - 1].cond >= d + 4) {
+        fe_done(&loops[nloops - 1]);
+        nloops--;
+    }
+    Ctx x = ctx_of(c);
+    uint32_t off = d + 4;
+    int n = x.d[off++];
+    EV a[3] = {{0}, {0}, {0}};
+    for (int i = 0; i < n; i++) {
+        EV e = eval_at(&x, &off, i > 0);   // the variables as variables
+        if (i < 3)
+            a[i] = e;
+        else
+            ev_free(&e);
+    }
+    wrs32(c->opcode_offset_ptr, off);
+    Loop l = {.script = c->script, .locals = c->locals, .cond = d + 4, .start = off, .end = end, .fe = 3};
+    Arr *src = n >= 2 && !x.err ? arr_of(&a[0]) : NULL;
+    if (src && nloops < 64) {
+        int value_ok = a[1].t == T_VAR && a[1].var, key_ok = n >= 3 && a[2].t == T_VAR && a[2].var;
+        int map = src->kind != ARR_ARRAY, keys_are_text = src->kind == ARR_STRINGMAP;
+        if (n < 3 && map && value_ok) {   // the one variable takes the keys
+            l.keyvar = a[1].var;
+            l.keytype = a[1].vt;
+        } else {
+            if (value_ok) {
+                l.itvar = a[1].var;
+                l.valtype = a[1].vt;
+            }
+            if (key_ok) {
+                l.keyvar = a[2].var;
+                l.keytype = a[2].vt;
+            }
+        }
+        // a key variable has to be of the keys' kind; no variable at all is no loop
+        int bad = (l.keyvar && (keys_are_text ? l.keytype != 2 : l.keytype > 1)) || (!l.itvar && !l.keyvar);
+        if (bad)
+            fail(&x, "ForEachAlt: the key variable isn't of the kind of the array's keys");
+        else
+            l.src = copy_array(a[0].t == T_ARR ? a[0].arr : (uint32_t)to_num(&a[0]), x.mod, 0);
+    } else if (!x.err) {
+        fail(&x, "ForEachAlt: the source isn't an array");
+    }
+    for (int i = 0; i < 3; i++)
+        ev_free(&a[i]);
+    if (!l.src) {
+        pending_jump = (int32_t)end;
+        return 1;
+    }
+    if_note(c, &l);
+    if (!fe_step(c, &l)) {
+        fe_done(&l);
+        pending_jump = (int32_t)end;
+        return 1;
+    }
+    loops[nloops++] = l;
+    return 1;
+}
+// Jmp offset, Jmp_If_True condition offset, Jmp_If_False condition offset: what NVSE's newer script compiler writes for
+// its own flow of control. The script goes on at that offset of its data; 1 when it jumped.
+static int jump_line(const FMECall *c, double *r, int when) {   // when: -1 always, 0 if false, 1 if true
+    ARGS(2, 0);
+    int target = when < 0 ? 0 : 1;
+    if (na > target && (when < 0 || truth(&a[0]) == when)) {
+        pending_jump = (int32_t)to_num(&a[target]);
+        *r = 1;
+    }
+    DONE;
+}
+static int c_jmp(const FMECall *c, double *r) {
+    return jump_line(c, r, -1);
+}
+static int c_jmp_if_true(const FMECall *c, double *r) {
+    return jump_line(c, r, 1);
+}
+static int c_jmp_if_false(const FMECall *c, double *r) {
+    return jump_line(c, r, 0);
+}
+// @PushExecutionContext / @PopExecutionContext: NVSE's compiler puts these around a command whose arguments it
+// compiled itself, so that the command's own argument reader finds the calling reference, the container and the
+// command. Kept as NVSE keeps them, a stack per thread; popping an empty stack fails. Nothing in FME reads the stack:
+// its argument reader gets all of that from the call itself.
+static _Thread_local struct {
+    uint32_t this_obj, container;
+    uint16_t opcode;
+} exec_contexts[64];
+static _Thread_local int nexec_contexts;
+static int c_push_context(const FMECall *c, double *r) {
+    *r = 0;
+    if (nexec_contexts < 64) {
+        uint16_t op = 0;
+        uint32_t off = rds32(c->opcode_offset_ptr);
+        if (off >= 4) memcpy(&op, gp(c->script_data + off - 4), 2);
+        exec_contexts[nexec_contexts].this_obj = c->this_obj;
+        exec_contexts[nexec_contexts].container = c->containing_obj;
+        exec_contexts[nexec_contexts].opcode = op;
+    }
+    nexec_contexts++;
+    return 1;
+}
+static int c_pop_context(const FMECall *c, double *r) {
+    (void)c;
+    *r = 0;
+    if (!nexec_contexts) return 0;
+    nexec_contexts--;
+    return 1;
+}
+// OnSell: the game marks it, but NVSE takes it where the barter menu moves the item (hooks.txt), to hand the handlers
+// the item sold (a base form, where the game's own events give a reference) and who sold it. While they run,
+// GetSoldItemInvRef (fme_nvse_refs.c) gives an inventory reference for the item.
+uint32_t fme_sold_item, fme_sold_seller;   // the stack's object and the seller, while OnSell's handlers run
+void fme_on_sell(CPU *c, uint32_t entry, uint32_t seller) {
+    if (!(game_events_in_use & 0x4000) || entry < 0x10000 || seller < 0x10000) return;
+    uint32_t item = rds32(entry + 8);
+    if (!item || FORM_TYPE(seller) < FT_REFR || FORM_TYPE(seller) > FT_LAST_REF) return;
+    if (!fx) fx = fme_api();
+    CPU saved = *c;
+    fme_sold_item = item;
+    fme_sold_seller = seller;
+    Val args[2] = {{.type = V_FORM, .form = FORM_ID(item)}, {.type = V_FORM, .form = FORM_ID(seller)}};
+    dispatch("onsell", 0, args, 2);
+    fme_sold_item = fme_sold_seller = 0;
+    *c = saved;
+}
+
+// CompileScript "file" [compile again]: a script file under Data/nvse/user_defined_functions compiled to a function
+// script, to call. Compiled once and kept, unless asked to compile again. NVSE compiles every file there when the
+// game starts; here a file is compiled when first asked for. Nothing (0) for a file that isn't there, has no
+// extension or doesn't compile.
+static int c_compilescript(const FMECall *c, double *r) {
+    ARGS(2, 0);
+    if (!na || a[0].t != T_STR || !a[0].s[0]) {
+        DONE;
+    }
+    char path[256];
+    snprintf(path, sizeof path, "%s", a[0].s);
+    for (char *p = path; *p; p++)
+        if (*p == '\\') *p = '/';
+    int again = na > 1 && truth(&a[1]), at = -1;
+    for (int i = 0; i < nfile_scripts; i++)
+        if (!strcasecmp(file_scripts[i].path, path)) at = i;
+    uint32_t script = at >= 0 && !again ? file_scripts[at].script : 0;
+    const char *slash = strrchr(path, '/'), *dot = strrchr(path, '.');
+    if (!script && dot && (!slash || dot > slash)) {
+        char full[1400];
+        snprintf(full, sizeof full, "%s/Data/nvse/user_defined_functions/%s", rt_game_dir, path);
+        FILE *f = fopen(full, "rb");
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            // room in front for a name line: NVSE names the script itself, so a file may start without one
+            char head[400], *src = n >= 0 ? malloc((size_t)n + sizeof head + 1) : NULL;
+            if (src) {
+                static int count;
+                const char *stem = slash ? slash + 1 : path;
+                int h = snprintf(head, sizeof head, "scn nvseRuntimeScript%d%.*s\n", count++, (int)(dot - stem), stem);
+                for (char *p = head + 4; *p && *p != '\n'; p++)
+                    if (!isalnum((unsigned char)*p)) *p = '_';
+                char *text = src + h;
+                text[fread(text, 1, (size_t)n, f)] = 0;
+                const char *first = text;
+                if (!strncmp(first, "\xef\xbb\xbf", 3)) first += 3;
+                first += strspn(first, " \t\r\n");
+                int named = !strncasecmp(first, "scn", 3) || !strncasecmp(first, "scriptname", 10);
+                if (named)
+                    memmove(src, text, strlen(text) + 1);
+                else
+                    memcpy(src, head, (size_t)h);
+                uint32_t fme_script_from_source(const char *);
+                script = fme_script_from_source(src);
+                free(src);
+            }
+            fclose(f);
+        }
+        if (script && (at >= 0 || nfile_scripts < 256)) {
+            if (at < 0) at = nfile_scripts++;
+            snprintf(file_scripts[at].path, sizeof file_scripts[at].path, "%s", path);
+            file_scripts[at].script = script;
+        }
+    }
+    if (script) {
+        uint32_t id = FORM_ID(script);
+        memcpy(r, &id, 4);
+    }
+    DONE;
+}
+
 // ---- asking about handlers ----
 // A handler as scripts see it: [script, filters], the filters a string map of "first", "second" and the numbered ones
 // by their number as text.
@@ -4032,6 +4272,7 @@ static void game_event_run(const GameEvent *e) {
 void fme_mark_event(CPU *c) {
     uint32_t other = rds32(c->esp + 4), list = rds32(c->esp + 8), mask = rds32(c->esp + 12);
     if (!list || !(game_events_in_use & mask)) return;
+    if (mask == 0x4000) return;   // OnSell comes from the barter menu instead (fme_on_sell)
     uint32_t ref = REF_OF_EXTRA_LIST(list);
     if (!is_reference_object(ref)) return;
     static uint32_t last_ref, last_other, last_mask, hit_victim, hit_attacker, hitwith_actor, hitwith_weapon;
@@ -4237,6 +4478,13 @@ FMEExecute nvse_expr_lookup(const char *name) {
         {"RemoveEventHandler", c_removeeventhandler},
         {"DispatchEvent", c_dispatchevent},
         {"SetEventHandlerAlt", c_seteventhandleralt},
+        {"ForEachAlt", c_foreachalt},
+        {"Jmp", c_jmp},
+        {"Jmp_If_True", c_jmp_if_true},
+        {"Jmp_If_False", c_jmp_if_false},
+        {"@PushExecutionContext", c_push_context},
+        {"@PopExecutionContext", c_pop_context},
+        {"CompileScript", c_compilescript},
         {"DispatchEventAlt", c_dispatcheventalt},
         {"DumpEventHandlers", c_dumpeventhandlers},
         {"GetEventHandlers", c_geteventhandlers},

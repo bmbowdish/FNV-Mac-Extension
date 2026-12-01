@@ -79,3 +79,7 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 # ScriptEventList's MarkEvent (0x5ac750, entry; cdecl: the other form, the reference's extra data list, the event's
 # mask): the game's own events for SetEventHandler (fme_expr.c)
 5ac750 void fme_mark_event(CPU *); fme_mark_event(c);
+# The barter menu taking an item from its seller (two places: a vendor's item at 0x72fe3e, the player's at 0x72ff20;
+# ecx the inventory entry, [ebp-0x6c] the menu, which keeps the vendor at +0x80): NVSE's OnSell (fme_expr.c)
+72fe3e { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_on_sell(CPU *, uint32_t, uint32_t); fme_on_sell(c, R_ecx, rd32(rd32(R_ebp + 0xffffff94u) + 0x80)); c->esp = e_; c->ebp = b_; }
+72ff20 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_on_sell(CPU *, uint32_t, uint32_t); fme_on_sell(c, R_ecx, rd32(0x11dea3cu)); c->esp = e_; c->ebp = b_; }

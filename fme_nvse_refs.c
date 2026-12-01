@@ -806,7 +806,7 @@ static int c_isloaddoor(const FMECall *c, double *r) {
     }
 DOOR_F(c_door_x, 4, "GetDoorTeleportX")
 DOOR_F(c_door_y, 8, "GetDoorTeleportY")
-    DOOR_F(c_door_z, 12, "GetDoorTeleportZ") static int c_door_rot(const FMECall *c, double *r) {
+DOOR_F(c_door_z, 12, "GetDoorTeleportZ") static int c_door_rot(const FMECall *c, double *r) {
     A(1) uint32_t t = teleport(c, &a[0]);
     *r = t ? rdsf(t + 0x18) * 57.29577951308232 : 0;
     echo_num("GetDoorTeleportRot", *r);
@@ -1160,6 +1160,17 @@ static int c_evaluateinventory(const FMECall *c, double *r) {
     return 1;
 }
 
+// GetSoldItemInvRef: inside an OnSell handler (fme_expr.c), an inventory reference for the item being sold: the
+// seller's first stack of it. Nothing outside one.
+static int c_getsolditeminvref(const FMECall *c, double *r) {
+    (void)c;
+    extern uint32_t fme_sold_item, fme_sold_seller;
+    *r = 0;
+    uint32_t id = 0;
+    if (fme_sold_item && fme_sold_seller && fme_inv_refs_for_item(fme_sold_seller, fme_sold_item, &id, 1) > 0)
+        memcpy(r, &id, 4);
+    return 1;
+}
 FMEExecute nvse_refs_lookup(const char *name) {
     fx = fme_api();
     static const struct {
@@ -1195,6 +1206,7 @@ FMEExecute nvse_refs_lookup(const char *name) {
         {"SetTokenValueAndRef", c_settokenvalueref},
         {"GetPaired", c_getpaired},
         {"EquipItem2", c_equipitem2},
+        {"GetSoldItemInvRef", c_getsolditeminvref},
         {"HasEffectShader", c_haseffectshader},
         {"EvaluateInventory", c_evaluateinventory},
         {"GetCurrentHealth", c_curhealth},
