@@ -50,3 +50,29 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 7052f0 { extern int fme_mute_ui; if (fme_mute_ui) { R_eax = 0; R_esp += 4; return; } }
 # PlayerCharacter::Set3D (0x94eb40), the jump that refuses to drop the player's own model: NVSE's Update3D (fme_nvse_game.c)
 94eb7a { extern int fme_player_unload3d; if (fme_player_unload3d) goto L_94eb8e; }
+# NVSE's per-mod player controls (fme_nvse_controls.c): fme_pc_off holds the controls any mod has off.
+# PlayerCharacter::GetControlFlag (0x5a03f0), where the player's own flag byte has been read: the game's seven added.
+5a0401 { extern uint32_t fme_pc_off; R_ecx |= fme_pc_off & 0x7f; }
+# Attacking (0x80). The call that fires the weapon is left out and counts as "did not fire"; the attack input is not
+# remembered while the weapon is out (an automatic weapon would otherwise fire once attacking is back on).
+949cf1 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x80) { R_esp += 4; R_eax &= ~0xFFu; wr8(R_ebp + 0xffffff8eu, 0); goto L_949d4d; } }
+9489fb { extern uint32_t fme_pc_off; if (fme_pc_off & 0x80) { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_pc_swallow_attack(void); int s_ = fme_pc_swallow_attack(); c->esp = e_; c->ebp = b_; if (s_) goto L_949676; } }
+# Entering VATS (0x100), jumping (0x200), aiming or blocking (0x400): the control reads as not pressed.
+942889 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x100) R_eax = 0; }
+942164 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x200) R_eax = 0; }
+941f54 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x400) R_eax = 0; }
+941f64 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x400) R_eax = 0; }
+# Running (0x800): with a controller the run branch is skipped; otherwise the running bit leaves the movement flags
+# before the speed is worked out.
+941702 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x800) goto L_941792; }
+941b60 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x800) wr16(R_ebp + 0xffffff94u, (uint16_t)(rd16(R_ebp + 0xffffff94u) & ~0x200u)); }
+# Waiting (0x2000) and sleeping (0x1000): the wait key finds controls disabled; ShowSleepWaitMenu's check of whether the
+# player may sleep or wait is left out (so none of its messages show) and no menu opens; a bed refuses.
+9423a1 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x2000) R_eax = (R_eax & ~0xFFu) | 1; }
+5e00da { extern uint32_t fme_pc_off; if (fme_pc_off & (rd32(R_ebp + 0xfffffff8u) ? 0x1000u : 0x2000u)) goto L_5e00fa; }
+509660 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x1000) { R_eax &= ~0xFFu; goto L_509880; } }
+# Fast travel (0x4000): the map marker click ends before the game's own checks and messages.
+798020 { extern uint32_t fme_pc_off; if (fme_pc_off & 0x4000) goto L_798348; }
+# Reloading (0x8000): PlayerCharacter's Reload (0x95d3f0, entry; weapon, animation type, ...) refuses a reload with an
+# animation (types 1 and 2), except while VATS plays an attack back (VATS camera mode 4).
+95d3f0 { extern uint32_t fme_pc_off; if ((fme_pc_off & 0x8000) && rd32(0x11f2258u) != 4 && (rd32(R_esp + 8) == 1 || rd32(R_esp + 8) == 2)) { R_eax &= ~0xFFu; R_esp += 20; return; } }

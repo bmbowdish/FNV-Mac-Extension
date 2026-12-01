@@ -79,11 +79,12 @@ static double num(const FMEArg *a) {
     }
 #define D2R (M_PI / 180.0)
 MATH1(c_exp, exp(x))
-MATH1(c_log10, log10(x)) MATH1(c_floor, floor(x)) MATH1(c_ceil, ceil(x)) MATH1(c_sinh, sinh(x)) MATH1(c_cosh, cosh(x))
-    MATH1(c_tanh, tanh(x)) MATH1(c_dsin, sin(x *D2R)) MATH1(c_dcos, cos(x *D2R)) MATH1(c_dtan, tan(x *D2R))
-        MATH1(c_dasin, asin(x) / D2R) MATH1(c_dacos, acos(x) / D2R) MATH1(c_datan, atan(x) / D2R)
-            MATH1(c_dsinh, sinh(x *D2R)) MATH1(c_dcosh, cosh(x *D2R)) MATH1(c_dtanh, tanh(x *D2R))
-                MATH2(c_pow, pow(x, y)) MATH2(c_fmod, y != 0 ? x - y * floor(x / y) : 0) MATH2(c_atan2, atan2(x, y))
+MATH1(c_log10, log10(x))
+MATH1(c_floor, floor(x)) MATH1(c_ceil, ceil(x)) MATH1(c_sinh, sinh(x)) MATH1(c_cosh, cosh(x)) MATH1(c_tanh, tanh(x))
+    MATH1(c_dsin, sin(x *D2R)) MATH1(c_dcos, cos(x *D2R)) MATH1(c_dtan, tan(x *D2R)) MATH1(c_dasin, asin(x) / D2R)
+        MATH1(c_dacos, acos(x) / D2R) MATH1(c_datan, atan(x) / D2R) MATH1(c_dsinh, sinh(x *D2R))
+            MATH1(c_dcosh, cosh(x *D2R)) MATH1(c_dtanh, tanh(x *D2R)) MATH2(c_pow, pow(x, y))
+                MATH2(c_fmod, y != 0 ? x - y * floor(x / y) : 0) MATH2(c_atan2, atan2(x, y))
                     MATH2(c_datan2, atan2(x, y) / D2R) static int c_rand(const FMECall *c, double *r) {
     ARGS(2);
     double lo = num(&a[0]), hi = num(&a[1]);
@@ -100,9 +101,9 @@ MATH1(c_log10, log10(x)) MATH1(c_floor, floor(x)) MATH1(c_ceil, ceil(x)) MATH1(c
         return 1;                                                                                                      \
     }
 BITS2(c_lshift, y < 32 ? x << y : 0)
-BITS2(c_rshift, y < 32 ? x >> y : 0) BITS2(c_and, x &y) BITS2(c_or, x | y) BITS2(c_xor, x ^ y)
-    BITS2(c_clearbit, y < 32 ? x & ~(1u << y) : x)
-        BITS2(c_setbit, y < 32 ? x | (1u << y) : x) static int c_not(const FMECall *c, double *r) {
+BITS2(c_rshift, y < 32 ? x >> y : 0)
+BITS2(c_and, x &y) BITS2(c_or, x | y) BITS2(c_xor, x ^ y) BITS2(c_clearbit, y < 32 ? x & ~(1u << y) : x)
+    BITS2(c_setbit, y < 32 ? x | (1u << y) : x) static int c_not(const FMECall *c, double *r) {
     ARGS(1);
     *r = (double)(uint32_t)~(uint32_t)(int64_t)num(&a[0]);
     return 1;
@@ -404,6 +405,7 @@ FMEExecute nvse_game_lookup(const char *name);                 // fme_nvse_game.
 FMEExecute nvse_refs_lookup(const char *name);                 // fme_nvse_refs.c
 FMEExecute nvse_math_lookup(const char *name);                 // fme_nvse_math.c
 FMEExecute nvse_script_lookup(const char *name);               // fme_nvse_script.c
+FMEExecute nvse_controls_lookup(const char *name);             // fme_nvse_controls.c
 FMEExecute nvse_input_lookup(const char *name);                // fme_nvse_input.c
 FMEExecute nvse_strings_lookup(const char *name);              // fme_nvse_strings.c
 FMEExecute nvse_ui_lookup(const char *name);                   // fme_nvse_ui.c
@@ -430,6 +432,7 @@ FMEExecute nvse_native_lookup(const char *name, uint16_t op, int kind) {
     if (!fn) fn = nvse_refs_lookup(name);
     if (!fn) fn = nvse_math_lookup(name);
     if (!fn) fn = nvse_script_lookup(name);
+    if (!fn) fn = nvse_controls_lookup(name);
     if (!fn)
         fn = nvse_expr_lookup(
             name);   // plain-parameter commands that live with the script engine (GetUserTime, the _OLD calls)

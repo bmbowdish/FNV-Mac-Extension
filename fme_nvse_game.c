@@ -489,7 +489,9 @@ int fme_c_goto(const FMECall *, double *);
 static unsigned load_epoch = 0;
 void fme_on_load_game(CPU *c) {
     void fme_cosave_on_load(CPU *);
+    void fme_pc_reset(void);
     load_epoch++;
+    fme_pc_reset();   // NVSE's per-mod player controls start over (fme_nvse_controls.c)
     fme_cosave_on_load(c);
 }   // hooks.txt: BGSSaveLoadGame::LoadGame(name, ...)
 #define NSEEN 4096
