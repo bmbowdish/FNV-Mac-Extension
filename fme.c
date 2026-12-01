@@ -110,6 +110,12 @@ static void exec_tramp(CPU *c, uintptr_t ctx) {
     if (res) r = rdsd(res);
     int ok = cmd->fn(&call, &r);
     if (res) wrsd(res, r);
+    // The game remembers the last reference variable it resolved (per thread: script, index and variables at
+    // +0x288 / +0x280 / +0x284 of the thread's block, the entry at +0x27c) and gives that entry again without looking
+    // at the variable. `set ref to SomeCommand` with a command of ours changes the variable behind it, so the next
+    // use of the variable would still get the old form: forget the remembered entry after every command.
+    uint32_t slots = c->fsbase ? rds32(c->fsbase + 0x2c) : 0, blk = slots ? rds32(slots + 4 * rds32(0x0126fd98u)) : 0;
+    if (blk) wrs32(blk + 0x288, 0);
     last_result = r;
     last_op = cmd->op;
     last_calls++;

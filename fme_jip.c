@@ -150,6 +150,7 @@ static int c_keyup(const FMECall *c, double *r) {
 }
 
 #include <pthread.h>
+#include <sys/stat.h>
 pthread_t fme_game_thread;
 int fme_game_thread_set;   // the thread the frame hook runs on
 // menu mode, as the game's MenuMode command with no arguments has it: InterfaceManager's mode byte (+0xc) is 1 in
@@ -2347,24 +2348,53 @@ static int c_fcos(const FMECall *c, double *r) {
     *r = cos((double)a[0].f * 3.14159265358979323846 / 180.0);
     return 1;
 }
-static int c_fileexists(const FMECall *c, double *r) {   // a path under the game folder, any letter case
+// FileExists "path" [folder]: a path under Data. On disk: 1 when it is a file and a file was asked for, or a folder
+// and a folder was asked for (else 0). Not on disk, and a file asked for: 2 when one of the game's loaded archives
+// holds it. Any letter case.
+static int file_archived(const char *path) {   // path under Data, backslashes
+    static const struct {
+        const char *ext;
+        uint16_t type;
+    } types[] = {{"nif", 1},    {"egm", 1},    {"egt", 1},    {"kf", 1},      {"psa", 1},     {"tri", 1},
+                 {"dds", 2},    {"fnt", 2},    {"psd", 2},    {"tai", 2},     {"tex", 2},     {"wav", 8},
+                 {"lip", 0x10}, {"ogg", 0x10}, {"spt", 0x40}, {"ctl", 0x100}, {"dat", 0x100}, {"dlodsettings", 0x100},
+                 {"xml", 0x100}};
+    const char *dot = strrchr(path, '.');
+    uint16_t type = 0;
+    for (size_t i = 0; dot && i < sizeof types / sizeof types[0]; i++)
+        if (!strcasecmp(dot + 1, types[i].ext)) type = types[i].type;
+    if (!type) return 0;   // the kinds of file archives are searched for, as JIP has them
+    // the game's own lookup: the path's two hashes (0xafd270), then each loaded archive of that kind
+    // (list at *0x11f8160: {archive, next}; kinds at archive +0x180) asked for the file (Archive::FindFile 0xaf9bf0)
+    uint32_t g = gstrdup(path), buf = gcalloc(1, 32), ha[3] = {g, buf, buf + 8};
+    fx->call(0x00afd270u, 3, ha);
+    int found = 0;
+    for (uint32_t node = rds32(0x011f8160u); node && !found; node = rds32(node + 4)) {
+        uint32_t archive = rds32(node);
+        if (!archive || !(rds16(archive + 0x180) & type)) continue;
+        uint32_t fa[5] = {buf, buf + 8, buf + 16, buf + 20, g};
+        found = (fx->call_this(0x00af9bf0u, archive, 5, fa) & 0xff) != 0;
+    }
+    gfree(g);
+    gfree(buf);
+    return found;
+}
+static int c_fileexists(const FMECall *c, double *r) {
     ARGS(2);
-    char w[600], h[1400];
+    int want_folder = HAS(1) && a[1].u != 0;
+    char w[600], rel[600];
     snprintf(w, sizeof w, "%s", a[0].s);
     for (char *q = w; *q; q++)
         if (*q == '\\') *q = '/';
-    snprintf(h, sizeof h, "%s/%s", rt_game_dir, w);
-    if (access(h, F_OK) == 0) {
-        *r = 1;
-        return 1;
-    }
+    snprintf(rel, sizeof rel, "%s", w);
     char cur[1400];
-    snprintf(cur, sizeof cur, "%s", rt_game_dir);   // each part matched without regard to case
-    for (char *save = NULL, *part = strtok_r(w, "/", &save); part; part = strtok_r(NULL, "/", &save)) {
+    snprintf(cur, sizeof cur, "%s/Data", rt_game_dir);
+    int found = 1;   // each part matched without regard to case
+    for (char *save = NULL, *part = strtok_r(w, "/", &save); part && found; part = strtok_r(NULL, "/", &save)) {
         DIR *d = opendir(cur);
         struct dirent *de;
-        int found = 0;
-        if (!d) return 1;
+        found = 0;
+        if (!d) break;
         while ((de = readdir(d)))
             if (!strcasecmp(de->d_name, part)) {
                 size_t l = strlen(cur);
@@ -2373,9 +2403,16 @@ static int c_fileexists(const FMECall *c, double *r) {   // a path under the gam
                 break;
             }
         closedir(d);
-        if (!found) return 1;
     }
-    *r = 1;
+    struct stat st;
+    if (found && stat(cur, &st) == 0) {
+        *r = (S_ISDIR(st.st_mode) != 0) == want_folder;
+    } else if (!want_folder) {
+        for (char *q = rel; *q; q++)
+            if (*q == '/') *q = '\\';
+        *r = file_archived(rel) ? 2 : 0;
+    }
+    if (fx->is_console()) fx->console_print("FileExists >> %g", *r);
     return 1;
 }
 

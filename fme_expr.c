@@ -3245,20 +3245,19 @@ static int c_createformlist(const FMECall *c, double *r) {
     memcpy(r, &id, 4);
     if (na >= 1 && a[0].t == T_STR && a[0].s[0] && id) fme_edid_set(a[0].s, id);
     Arr *ar = na >= 2 ? arr_of(&a[1]) : NULL;
+    uint32_t tail = l + 0x18;   // the list's nodes: {form, next}, the first one inside the form list; kept in order
     for (uint32_t i = 0; ar && i < ar->n; i++) {
         const Val *e = &ar->el[i].v;
         uint32_t f = e->type == V_FORM ? fx->lookup_form(e->form) : 0;
         if (!f) continue;
-        if (!rds32(l + 0x18))
-            wrs32(l + 0x18, f);
-        else {
+        if (rds32(tail)) {
             uint32_t nn = fx->alloc(8);
             if (!nn) break;
-            wrs32(nn, rds32(l + 0x18));
-            wrs32(nn + 4, rds32(l + 0x1c));
-            wrs32(l + 0x18, f);
-            wrs32(l + 0x1c, nn);
+            wrs32(nn + 4, 0);
+            wrs32(tail + 4, nn);
+            tail = nn;
         }
+        wrs32(tail, f);
     }
     DONE;
 }
@@ -3734,6 +3733,13 @@ static const char *mod_file_name(uint8_t mod) {
 // DispatchEvent "name" [string map] [sender]: an event of scripts' own, its handlers called with one string map: the
 // given one (or a new one) with eventName and eventSender (the sending mod's file, unless a sender is named) added.
 // 1 also when nothing listens; 0 for one of NVSE's own events or a map that isn't a string map.
+// how many parameters a function script takes (-1: not a function script). Its compiled data (form +0x30) starts
+// with the name line, then the Function block (type 0x0d) with the parameter count at offset 15.
+static int function_param_count(uint32_t id) {
+    uint32_t locals, s = script_of(id, &locals), d = s ? rds32(s + 0x30) : 0;
+    if (!d || rds8(d) != 0x1d || rds8(d + 4) != 0x10 || rds16(d + 8) != 0x0d) return -1;
+    return rds8(d + 15);
+}
 static int c_dispatchevent(const FMECall *c, double *r) {
     ARGS(3, 0);
     if (!na || a[0].t != T_STR) {
@@ -3769,6 +3775,15 @@ static int c_dispatchevent(const FMECall *c, double *r) {
     for (int k = 0; k < n; k++) {
         const Handler *h = &handlers[order[k]];
         if (h->removed || h->first || h->second || !filters_match(h, 0, &arg, 1)) continue;
+        // the map is the one argument: NVSE reports a function with another number of parameters and passes it by
+        int np = function_param_count(h->handler);
+        if (np >= 0 && np != 1) {
+            static int w;
+            if (w++ < 10)
+                fx->log("DispatchEvent %s: handler %08X takes %d parameters, the event gives 1: not run", name,
+                        h->handler, np);
+            continue;
+        }
         EV ev = ev_arr(map);
         run_handler(order[k], name, &ev, 1, 0);
     }
@@ -3934,6 +3949,25 @@ void fme_on_sell(CPU *c, uint32_t entry, uint32_t seller) {
     Val args[2] = {{.type = V_FORM, .form = FORM_ID(item)}, {.type = V_FORM, .form = FORM_ID(seller)}};
     dispatch("onsell", 0, args, 2);
     fme_sold_item = fme_sold_seller = 0;
+    *c = saved;
+}
+
+// An item dropped into the world: NVSE takes it where the game has just made the reference for it (hooks.txt), since
+// the game's own mark comes without the dropper's list. OnDrop: who dropped it, the new reference. OnDropItem: who
+// dropped it, the item's base form.
+void fme_on_drop(CPU *c, uint32_t dropper, uint32_t item, uint32_t dropped) {
+    if (dropper < 0x10000) return;
+    if (!fx) fx = fme_api();
+    CPU saved = *c;
+    Val args[2] = {{.type = V_FORM, .form = FORM_ID(dropper)}, {.type = V_FORM, .form = 0}};
+    if (dropped >= 0x10000) {
+        args[1].form = FORM_ID(dropped);
+        dispatch("ondrop", 0, args, 2);
+    }
+    if (item >= 0x10000) {
+        args[1].form = FORM_ID(item);
+        dispatch("ondropitem", 0, args, 2);
+    }
     *c = saved;
 }
 
@@ -4269,11 +4303,30 @@ static void game_event_run(const GameEvent *e) {
     handling--;
     handlers_changed();
 }
+static void fx_log_event(uint32_t mask, uint32_t list, uint32_t other) {
+    if (!fx) fx = fme_api();
+    static int n;
+    if (n++ < 400)
+        fx->log("event mark: mask %08x list %08x other %08x (in use %08x)", mask, list, other, game_events_in_use);
+}
+static void game_event_from(CPU *c, uint32_t ref, uint32_t other, uint32_t mask);
 void fme_mark_event(CPU *c) {
     uint32_t other = rds32(c->esp + 4), list = rds32(c->esp + 8), mask = rds32(c->esp + 12);
+    static int trace = -1;
+    if (trace < 0) trace = getenv("FME_EVENT_TRACE") != NULL;
+    if (trace && (mask & 0x1f)) fx_log_event(mask, list, other);
     if (!list || !(game_events_in_use & mask)) return;
     if (mask == 0x4000) return;   // OnSell comes from the barter menu instead (fme_on_sell)
-    uint32_t ref = REF_OF_EXTRA_LIST(list);
+    game_event_from(c, REF_OF_EXTRA_LIST(list), other, mask);
+}
+// OnActorEquip: the game doesn't always mark it, so NVSE also takes it where an actor puts an item on (hooks.txt):
+// the actor, and the item's base form
+void fme_on_actor_equip(CPU *c, uint32_t actor, uint32_t item) {
+    if (getenv("FME_EVENT_TRACE")) fx_log_event(2, actor, item);
+    if (!(game_events_in_use & 2) || actor < 0x10000) return;
+    game_event_from(c, actor, item, 2);
+}
+static void game_event_from(CPU *c, uint32_t ref, uint32_t other, uint32_t mask) {
     if (!is_reference_object(ref)) return;
     static uint32_t last_ref, last_other, last_mask, hit_victim, hit_attacker, hitwith_actor, hitwith_weapon;
     if (ref == last_ref && other == last_other && mask == last_mask) return;
