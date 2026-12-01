@@ -208,10 +208,10 @@ FMEExecute nvse_ui_lookup(const char *name) {
         const char *n;
         FMEExecute f;
     } t[] = {
-        {"GetUIFloat", c_getuifloat},      {"SetUIFloat", c_setuifloat},       {"ModUIFloat", c_moduifloat},
-        {"SetUIString", c_setuistring},    {"SetUIStringEx", c_setuistringex}, {"GetUIFloatAlt", c_getuifloat},
-        {"SetUIFloatAlt", c_setuifloat},   {"SetUIStringAlt", c_setuistring},  {"GetCrosshairRef", c_crosshair},
-        {"GetDebugSelection", c_debugsel}, {"IsPlayerSwimming", c_swimming},   {"PickOneOf", c_pickoneof},
+        {"GetUIFloat", c_getuifloat},      {"SetUIFloat", c_setuifloat},        {"ModUIFloat", c_moduifloat},
+        {"SetUIString", c_setuistring},    {"SetUIStringEx", c_setuistringex},  {"GetUIFloatAlt", c_getuifloat},
+        {"SetUIFloatAlt", c_setuifloat},   {"SetUIStringAlt", c_setuistringex}, {"GetCrosshairRef", c_crosshair},
+        {"GetDebugSelection", c_debugsel}, {"IsPlayerSwimming", c_swimming},    {"PickOneOf", c_pickoneof},
     };
     for (size_t i = 0; i < sizeof t / sizeof t[0]; i++)
         if (!strcmp(t[i].n, name)) return t[i].f;
