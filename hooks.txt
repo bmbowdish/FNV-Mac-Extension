@@ -92,3 +92,41 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 # TESObjectREFR::Activate, once past its first checks ([ebp-0x12c] the reference, [ebp+8] who activates it): NVSE's
 # OnActivate (fme_expr.c)
 57318e { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_on_activate(CPU *, uint32_t, uint32_t); fme_on_activate(c, rd32(R_ebp + 0xfffffed4u), rd32(R_ebp + 8)); c->esp = e_; c->ebp = b_; }
+# NVSE's events from its other hooks (fme_expr.c, fme_nvse_hook_event; the numbers are its EV_ list). Each is at the
+# call NVSE replaces: ecx is that call's object, the calling function's arguments are at [ebp+8] on.
+# 0 OnApplyIMod, 1 OnRemoveIMod (two places): the reference the image space modifier is for
+529a37 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 0, rd32(R_ebp + 8), 0); c->esp = e_; c->ebp = b_; }
+529d37 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 1, rd32(R_ebp + 8), 0); c->esp = e_; c->ebp = b_; }
+86fe75 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); uint32_t o_ = rd32(R_ebp + 0xffffffe4u); fme_nvse_hook_event(c, 1, o_ >= 0x10000 ? rd32(o_ + 0x1c) : 0, 0); c->esp = e_; c->ebp = b_; }
+# 2 OnLockBroken, 3 OnLockpickSuccess (the door or container), 4 OnLockpickBroken (the lockpick menu at *0x11da204 keeps it at +0x6c)
+790461 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 2, R_ecx, 0); c->esp = e_; c->ebp = b_; }
+78f8e5 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 3, R_ecx, 0); c->esp = e_; c->ebp = b_; }
+78fe24 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); uint32_t m_ = rd32(0x11da204u); fme_nvse_hook_event(c, 4, m_ >= 0x10000 ? rd32(m_ + 0x6c) : 0, 0); c->esp = e_; c->ebp = b_; }
+# 5 OnTerminalHacked, 6 OnTerminalHackFailed: the computers menu (ecx) keeps the terminal at +0x198
+76717a { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 5, R_ecx >= 0x10000 ? rd32(R_ecx + 0x198) : 0, 0); c->esp = e_; c->ebp = b_; }
+7674b0 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 6, R_ecx >= 0x10000 ? rd32(R_ecx + 0x198) : 0, 0); c->esp = e_; c->ebp = b_; }
+# 7 OnRepair by the player (the item's inventory entry at *0x11da760), 8 by a merchant (entry in ecx, the merchant at *0x11da7f4)
+7b5cac { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 7, rd32(0x11da760u), 0); c->esp = e_; c->ebp = b_; }
+7b800e { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 8, R_ecx, rd32(0x11da7f4u)); c->esp = e_; c->ebp = b_; }
+# 9 OnDisable, 10 OnEnable: the script commands' calls; the reference is the first argument, already pushed
+5c47b6 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 9, rd32(R_esp), 0); c->esp = e_; c->ebp = b_; }
+5c453c { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 10, rd32(R_esp), 0); c->esp = e_; c->ebp = b_; }
+# 11 OnRefSet3D: after the call at 0x571090 (its object is kept at the call, used at the instruction after it)
+571090 { extern _Thread_local uint32_t fme_hook_this; fme_hook_this = R_ecx; }
+571095 { extern _Thread_local uint32_t fme_hook_this; uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 11, fme_hook_this, 0); c->esp = e_; c->ebp = b_; }
+# 12 OnRefUnset3D: before the call that takes the 3D away; 13 OnRefAttach: the reference a cell attaches ([ebp+8])
+5710ac { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 12, R_ecx, 0); c->esp = e_; c->ebp = b_; }
+549787 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 13, rd32(R_ebp + 8), 0); c->esp = e_; c->ebp = b_; }
+# 14 a cell's load state changing (TESObjectCELL's setter, entry: ecx the cell, the new state its argument): OnCellDetach, OnCellAttach
+4512a0 void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 14, c->ecx, rds32(c->esp + 4));
+# 15 OnCellRefsLoaded: after the call at 0x5518a5, when nothing of the cell is still queued
+5518a5 { extern _Thread_local uint32_t fme_hook_this; fme_hook_this = R_ecx; }
+5518aa { extern _Thread_local uint32_t fme_hook_this; uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_hook_event(CPU *, int, uint32_t, uint32_t); fme_nvse_hook_event(c, 15, fme_hook_this, 0); c->esp = e_; c->ebp = b_; }
+# The game started anew (0), left for the main menu (1), quit from the console (2), quit (3); a save file deleted
+# (4: DeleteFileA's path already pushed) or renamed (5: rename's two paths pushed): NVSE's events (fme_nvse_game_event)
+7d33ce { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 0, 0, 0); c->esp = e_; c->ebp = b_; }
+7d0b17 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 1, 0, 0); c->esp = e_; c->ebp = b_; }
+5b6ca6 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 2, 0, 0); c->esp = e_; c->ebp = b_; }
+7d0c3e { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 3, 0, 0); c->esp = e_; c->ebp = b_; }
+850398 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 4, rd32(R_esp), 0); c->esp = e_; c->ebp = b_; }
+85762b { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 5, rd32(R_esp), rd32(R_esp + 4)); c->esp = e_; c->ebp = b_; }

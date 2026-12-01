@@ -103,7 +103,9 @@ static void ev_free(EV *e) {
     e->s = NULL;
 }
 static int fail_quiet;   // testexpr: errors are the answer, not something to report
+static void script_error_event(const char *what);
 static void fail(Ctx *x, const char *what) {
+    if (!x->err && !fail_quiet) script_error_event(what);
     if (!x->err && !fail_quiet) {
         static int n;
         if (n++ < 40)
@@ -3971,6 +3973,189 @@ void fme_on_drop(CPU *c, uint32_t dropper, uint32_t item, uint32_t dropped) {
     *c = saved;
 }
 
+// ---- the events NVSE raises from hooks of its own (hooks.txt gives each its place in the game) ----
+// A handler gets the one form the event is about; OnRepair gets an inventory reference for the item, who repaired it
+// and 0 (the player's own repair) or 1 (a merchant's). Raised off the game's main thread, an event waits for the
+// next frame. The reference and cell events (the last five) are passed by while a save is loading and for forms
+// that are deleted or temporary (form flags 0x204020), as NVSE does.
+enum {
+    EV_APPLY_IMOD,
+    EV_REMOVE_IMOD,
+    EV_LOCK_BROKEN,
+    EV_LOCKPICK_SUCCESS,
+    EV_LOCKPICK_BROKEN,
+    EV_TERMINAL_HACKED,
+    EV_TERMINAL_HACK_FAILED,
+    EV_REPAIR,
+    EV_REPAIR_MERCHANT,
+    EV_DISABLE,
+    EV_ENABLE,
+    EV_REF_SET_3D,
+    EV_REF_UNSET_3D,
+    EV_REF_ATTACH,
+    EV_CELL_STATE,
+    EV_CELL_REFS_LOADED,
+};
+static pthread_mutex_t game_event_lock;
+static int event_has_handlers(const char *name) {
+    for (int i = 0; i < nhandlers; i++)
+        if (!handlers[i].removed && !strcasecmp(handlers[i].name, name)) return 1;
+    return 0;
+}
+typedef struct {
+    const char *name;
+    Val args[3];
+    int nargs;
+} HookEvent;
+static HookEvent hook_event_queue[512];
+static int nhook_event_queue;
+static void hook_event_send(CPU *c, const char *name, const Val *args, int nargs) {
+    extern pthread_t fme_game_thread;
+    extern int fme_game_thread_set;
+    if (!event_has_handlers(name)) return;   // nobody listens
+    if (!fme_game_thread_set || !pthread_equal(pthread_self(), fme_game_thread)) {
+        pthread_mutex_lock(&game_event_lock);
+        if (nhook_event_queue < 512) {
+            HookEvent *e = &hook_event_queue[nhook_event_queue++];
+            e->name = name;
+            e->nargs = nargs;
+            memcpy(e->args, args, sizeof args[0] * (size_t)nargs);
+        }
+        pthread_mutex_unlock(&game_event_lock);
+        return;
+    }
+    if (!fx) fx = fme_api();
+    CPU saved = *c;
+    dispatch(name, 0, args, nargs);
+    *c = saved;
+}
+static void hook_event_send_now(CPU *c, const char *name, const Val *args, int nargs) {
+    extern pthread_t fme_game_thread;
+    extern int fme_game_thread_set;
+    if (!event_has_handlers(name) || !fme_game_thread_set || !pthread_equal(pthread_self(), fme_game_thread)) return;
+    if (!fx) fx = fme_api();
+    CPU saved = *c;
+    dispatch(name, 0, args, nargs);
+    *c = saved;
+}
+static int form_can_have_events(uint32_t form) {
+    uint32_t saves = rds32(0x011ddf38u);   // BGSSaveLoadGame: flags at +0x244, 2 while a save loads
+    if (saves && (rds32(saves + 0x244) & 2)) return 0;
+    return !(rds32(form + 8) & 0x204020);
+}
+static void one_form_event(CPU *c, const char *name, uint32_t form) {
+    if (form < 0x10000) return;
+    Val arg = {.type = V_FORM, .form = FORM_ID(form)};
+    hook_event_send(c, name, &arg, 1);
+}
+static uint32_t cells_refs_loaded[1024];   // cells OnCellRefsLoaded has run for (NVSE: once for a cell's form)
+static int ncells_refs_loaded;
+void fme_nvse_hook_event(CPU *c, int which, uint32_t a, uint32_t b) {
+    int fme_inv_refs_for_item(uint32_t owner, uint32_t item, uint32_t *out, int max);
+    switch (which) {
+    case EV_APPLY_IMOD: one_form_event(c, "onapplyimod", a); break;
+    case EV_REMOVE_IMOD: one_form_event(c, "onremoveimod", a); break;
+    case EV_LOCK_BROKEN: one_form_event(c, "onlockbroken", a); break;
+    case EV_LOCKPICK_SUCCESS: one_form_event(c, "onlockpicksuccess", a); break;
+    case EV_LOCKPICK_BROKEN: one_form_event(c, "onlockpickbroken", a); break;
+    case EV_TERMINAL_HACKED: one_form_event(c, "onterminalhacked", a); break;
+    case EV_TERMINAL_HACK_FAILED: one_form_event(c, "onterminalhackfailed", a); break;
+    case EV_REPAIR:
+    case EV_REPAIR_MERCHANT: {   // a: the repaired item's inventory entry (its base form at +8); b: who repaired it
+        uint32_t player = rds32(0x011dea3cu), item = a >= 0x10000 ? rds32(a + 8) : 0, inv = 0;
+        if (!player || !item || !event_has_handlers("onrepair")) break;
+        if (which == EV_REPAIR) b = player;
+        fme_inv_refs_for_item(player, item, &inv, 1);
+        Val args[3] = {{.type = V_FORM, .form = inv},
+                       {.type = V_FORM, .form = b >= 0x10000 ? FORM_ID(b) : 0},
+                       {.type = V_NUM, .n = which == EV_REPAIR_MERCHANT}};
+        hook_event_send(c, "onrepair", args, 3);
+        break;
+    }
+    case EV_DISABLE: one_form_event(c, "ondisable", a); break;
+    case EV_ENABLE: one_form_event(c, "onenable", a); break;
+    case EV_REF_SET_3D:
+        if (a >= 0x10000 && form_can_have_events(a)) one_form_event(c, "onrefset3d", a);
+        break;
+    case EV_REF_UNSET_3D:   // only a reference that has 3D to lose (its render state at +0x64)
+        if (a >= 0x10000 && rds32(a + 0x64) && form_can_have_events(a)) one_form_event(c, "onrefunset3d", a);
+        break;
+    case EV_REF_ATTACH:
+        if (a >= 0x10000 && form_can_have_events(a)) one_form_event(c, "onrefattach", a);
+        break;
+    case EV_CELL_STATE:   // a cell's load state (+0x26) about to become b: 4 detaching, 6 attached
+        if (a < 0x10000) break;
+        wrs8(a + 0x26, (uint8_t)b);   // the handlers see the new state, as with NVSE; the game sets it again
+        if (!form_can_have_events(a)) break;
+        if (b == 4) one_form_event(c, "oncelldetach", a);
+        if (b == 6) one_form_event(c, "oncellattach", a);
+        break;
+    case EV_CELL_REFS_LOADED: {   // attached, with its loaded data (+0xc4) and no reference still queued (+0xa0, +0xa4)
+        if (a < 0x10000 || rds8(a + 0x26) != 6 || !rds32(a + 0xc4) || rds32(a + 0xa0) || rds32(a + 0xa4)) break;
+        int seen = 0;
+        pthread_mutex_lock(&game_event_lock);
+        for (int i = 0; i < ncells_refs_loaded && i < 1024; i++)
+            if (cells_refs_loaded[i] == a) seen = 1;
+        if (!seen) cells_refs_loaded[ncells_refs_loaded++ % 1024] = a;
+        pthread_mutex_unlock(&game_event_lock);
+        if (!seen && form_can_have_events(a)) one_form_event(c, "oncellrefsloaded", a);
+        break;
+    }
+    }
+}
+// RuntimeScriptError: a script error of the kind NVSE reports, its text as the argument (the texts here are FME's own)
+static void script_error_event(const char *what) {
+    static _Thread_local int inside;
+    if (inside || !event_has_handlers("runtimescripterror")) return;
+    extern pthread_t fme_game_thread;
+    extern int fme_game_thread_set;
+    if (!fme_game_thread_set || !pthread_equal(pthread_self(), fme_game_thread)) return;
+    inside = 1;
+    Val arg = {.type = V_STR, .s = (char *)what};
+    dispatch("runtimescripterror", 0, &arg, 1);
+    inside = 0;
+}
+// The game starting anew or being left: NewGame, ExitToMainMenu, QQQ (the console's quit), ExitGame. No arguments.
+// A save file deleted or renamed: NVSE passes the path of its own co-save (the save's path with .nvse for .fos) as
+// DeleteGame / RenameGame / RenameNewGame, and the save's file name as DeleteGameName; RenameGameName and
+// RenameNewGameName get the same paths as the two before them (so it is in NVSE).
+static void cosave_path(char *out, size_t n, const char *save) {
+    snprintf(out, n, "%s", save);
+    char *fos = strcasestr(out, ".fos");
+    if (fos && strlen(fos) + 1 < 64) {
+        char rest[64];
+        snprintf(rest, sizeof rest, "%s", fos + 4);   // ".bak" endings stay
+        snprintf(fos, n - (size_t)(fos - out), ".nvse%s", rest);
+    }
+}
+void fme_nvse_game_event(CPU *c, int which, uint32_t a, uint32_t b) {
+    static const char *const plain[] = {"newgame", "exittomainmenu", "qqq", "exitgame"};
+    if (which < 4) {
+        hook_event_send(c, plain[which], NULL, 0);
+        return;
+    }
+    char one[600], two[600];
+    Val arg = {.type = V_STR, .s = one};
+    if (a < 0x10000) return;
+    cosave_path(one, sizeof one, (const char *)gp(a));
+    if (which == 4) {   // deleted
+        hook_event_send_now(c, "deletegame", &arg, 1);
+        const char *path = (const char *)gp(a), *slash = strrchr(path, '\\'), *fwd = strrchr(path, '/');
+        if (fwd > slash) slash = fwd;
+        snprintf(two, sizeof two, "%s", slash ? slash + 1 : path);
+        arg.s = two;
+        hook_event_send_now(c, "deletegamename", &arg, 1);
+    } else if (b >= 0x10000) {   // renamed: a the old path, b the new one
+        hook_event_send_now(c, "renamegame", &arg, 1);
+        hook_event_send_now(c, "renamegamename", &arg, 1);
+        cosave_path(two, sizeof two, (const char *)gp(b));
+        arg.s = two;
+        hook_event_send_now(c, "renamenewgame", &arg, 1);
+        hook_event_send_now(c, "renamenewgamename", &arg, 1);
+    }
+}
+_Thread_local uint32_t fme_hook_this;   // the object of a call a hook wants to act after (hooks.txt)
+
 // CompileScript "file" [compile again]: a script file under Data/nvse/user_defined_functions compiled to a function
 // script, to call. Compiled once and kept, unless asked to compile again. NVSE compiles every file there when the
 // game starts; here a file is compiled when first asked for. Nothing (0) for a file that isn't there, has no
@@ -4389,6 +4574,17 @@ void fme_game_events_frame(void) {
         if (!fx) fx = fme_api();
         Val arg = {.type = V_NUM, .n = 1};
         dispatch("postloadgame", 0, &arg, 1);
+    }
+    if (nhook_event_queue) {
+        static HookEvent hq[512];
+        pthread_mutex_lock(&game_event_lock);
+        int hn = nhook_event_queue;
+        memcpy(hq, hook_event_queue, sizeof hq[0] * (size_t)hn);
+        nhook_event_queue = 0;
+        pthread_mutex_unlock(&game_event_lock);
+        if (!fx) fx = fme_api();
+        for (int i = 0; i < hn; i++)
+            dispatch(hq[i].name, 0, hq[i].args, hq[i].nargs);
     }
     if (!ngame_event_queue) return;
     GameEvent q[256];
