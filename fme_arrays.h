@@ -5,9 +5,25 @@
 #include <stdint.h>
 enum { V_NONE, V_NUM, V_FORM, V_STR, V_ARR };
 enum { ARR_ARRAY = 1, ARR_MAP = 2, ARR_STRINGMAP = 3 };
-typedef struct { int type; union { double n; uint32_t form; char *s; uint32_t arr; }; } Val;
-typedef struct { Val key, v; } ArrEl;
-typedef struct { int kind; uint8_t mod; int refs; ArrEl *el; uint32_t n, cap; } Arr;
+typedef struct {
+    int type;
+    union {
+        double n;
+        uint32_t form;
+        char *s;
+        uint32_t arr;
+    };
+} Val;
+typedef struct {
+    Val key, v;
+} ArrEl;
+typedef struct {
+    int kind;
+    uint8_t mod;
+    int refs;
+    ArrEl *el;
+    uint32_t n, cap;
+} Arr;
 Arr *fme_arr(uint32_t id);
 uint32_t fme_arr_new(int kind, uint8_t mod);
 void fme_arr_destroy(uint32_t id);

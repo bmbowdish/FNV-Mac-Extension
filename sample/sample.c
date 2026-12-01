@@ -30,9 +30,9 @@ int fme_plugin_load(const FMEInterface *api) {
     if (api->version < FME_VERSION) return 0;
     fx = api;
     api->set_opcode_base(0x7000);   // a real plugin picks its own range
-    static const FMEParam two_floats[] = { { "a", FME_PARAM_FLOAT, 0 }, { "b", FME_PARAM_FLOAT, 0 } };
-    static const FMEParam one_int[] = { { "formID", FME_PARAM_INT, 0 } };
-    api->register_command(&(FMECommand){ "AddNumbers", "", "adds two numbers", 0, 2, two_floats, add_numbers, 0 });
-    api->register_command(&(FMECommand){ "FormExists", "", "whether a form ID exists", 0, 1, one_int, form_exists, 0 });
+    static const FMEParam two_floats[] = {{"a", FME_PARAM_FLOAT, 0}, {"b", FME_PARAM_FLOAT, 0}};
+    static const FMEParam one_int[] = {{"formID", FME_PARAM_INT, 0}};
+    api->register_command(&(FMECommand){"AddNumbers", "", "adds two numbers", 0, 2, two_floats, add_numbers, 0});
+    api->register_command(&(FMECommand){"FormExists", "", "whether a form ID exists", 0, 1, one_int, form_exists, 0});
     return 1;
 }
