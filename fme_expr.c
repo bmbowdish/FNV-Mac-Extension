@@ -1575,7 +1575,24 @@ FMEExecute nvse_expr_lookup(const char *name) {
 static struct { uint32_t data, next, scratch; int on; } sarg;
 void fme_string_arg(CPU *c) {
     uint32_t data = rds32(c->ebp + 0xc), offp = rds32(c->ebp + 0x10), off = rds32(offp);
-    if (rds16(data + off) != 0xFFFF) return;
+    if (rds16(data + off) != 0xFFFF) {
+        // A plain string that starts with '$' names one of the script's string variables ("$sText", how NVSE's
+        // compiler passes a string variable to a command with an ordinary string parameter): its text is used. A
+        // name that is no variable of the script stays as written.
+        uint32_t len = rds16(data + off), script = rds32(c->ebp + 0x1c), locals = rds32(c->ebp + 0x20);
+        if (len < 2 || len > 255 || rds8(data + off + 2) != '$' || !script || !locals) return;
+        char name[256]; memcpy(name, gp(data + off + 3), len - 1); name[len - 1] = 0;
+        uint32_t vi = 0;
+        for (uint32_t n = script + 0x4c; n && !vi; n = rds32(n + 4)) { uint32_t v = rds32(n), nm = v ? rds32(v + 0x18) : 0; if (nm && !strcasecmp((const char *)gp(nm), name)) vi = v; }
+        uint32_t var = vi ? find_var(locals, rds32(vi)) : 0; if (!var) return;
+        const char *t = fme_str_get((uint32_t)rdsd(var + 8)); if (!t) t = "";
+        size_t l = strlen(t); if (l > 510) l = 510;
+        uint32_t scratch = gmalloc((uint32_t)l + 4);
+        wrs16(scratch, (uint16_t)l); memcpy(gp(scratch + 2), t, l);
+        sarg.data = data; sarg.next = off + 2 + len; sarg.scratch = scratch; sarg.on = 1;
+        wrs32(c->ebp + 0xc, scratch); wrs32(offp, 0);
+        return;
+    }
     if (!fx) fx = fme_api();
     FMECall call = { 0, data, rds32(c->ebp + 0x14), rds32(c->ebp + 0x18), rds32(c->ebp + 0x1c), rds32(c->ebp + 0x20), offp, 0, c };
     CPU saved = *c;
