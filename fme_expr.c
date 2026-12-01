@@ -21,6 +21,7 @@
 #include <strings.h>
 #include <math.h>
 #include <ctype.h>
+#include <dirent.h>
 #include "rt32.h"
 #include "fme.h"
 #include "fme_arrays.h"
@@ -3710,6 +3711,7 @@ static EV ev_of_val(const Val *v) {
 }
 // An event's handlers called with these arguments, on this reference. "first" and "second" filter the first two
 // arguments when those are forms.
+static void script_runner_event(const char *event);
 static void dispatch(const char *name, uint32_t this_obj, const Val *args, int nargs) {
     int order[256], n = handlers_for(name, order, 256);
     uint32_t this_id = this_obj ? FORM_ID(this_obj) : 0;
@@ -4519,6 +4521,7 @@ void fme_event_save_name(CPU *c, const char *event, const char *save) {
     snprintf(text, sizeof text, "%s%s", save, l > 4 && !strcasecmp(save + l - 4, ".fos") ? "" : ".fos");
     Val arg = {.type = V_STR, .s = text};
     dispatch(event, 0, &arg, 1);
+    script_runner_event(event);
     *c = saved;
 }
 static int post_load_due;
@@ -4574,6 +4577,7 @@ void fme_game_events_frame(void) {
         if (!fx) fx = fme_api();
         Val arg = {.type = V_NUM, .n = 1};
         dispatch("postloadgame", 0, &arg, 1);
+        script_runner_event("postloadgame");
     }
     if (nhook_event_queue) {
         static HookEvent hq[512];
@@ -4583,8 +4587,10 @@ void fme_game_events_frame(void) {
         nhook_event_queue = 0;
         pthread_mutex_unlock(&game_event_lock);
         if (!fx) fx = fme_api();
-        for (int i = 0; i < hn; i++)
+        for (int i = 0; i < hn; i++) {
             dispatch(hq[i].name, 0, hq[i].args, hq[i].nargs);
+            script_runner_event(hq[i].name);
+        }
     }
     if (!ngame_event_queue) return;
     GameEvent q[256];
@@ -4595,6 +4601,148 @@ void fme_game_events_frame(void) {
     pthread_mutex_unlock(&game_event_lock);
     for (int i = 0; i < n; i++)
         game_event_run(&q[i]);
+}
+// ---- JIP LN's script runner ----
+// Loose script files in Data/nvse/plugins/scripts, each run at the moment its first two letters name (JIP LN NVSE's
+// behaviour, read in its source; nothing copied): gr_ once when the game starts, gl_ after every load, ng_ on a new
+// game, ln_ after a load or a new game, sg_ after a save, xm_ on going back to the main menu, xg_ on quitting.
+// Names are case-insensitive and the third character must be '_'. A file is compiled once, as a partial script (no
+// scn or begin block, as for console lines), and run with no calling reference. On each of those moments xNVSE's own
+// event handlers run first and plugins are told after (PluginManager::Dispatch_Message), so these run after the
+// handlers for the same moment: a handler a gl_ file registers for "PostLoadGame" first fires on the next load.
+typedef struct {
+    char name[128];
+    char on[3];
+    uint32_t script;
+} RunnerScript;
+static RunnerScript runner_scripts[256];
+static int nrunner_scripts;
+uint32_t fme_script_from_source(const char *);
+// a folder under the game folder, its parts matched without regard to case (mods ship "NVSE" and "nvse")
+static DIR *open_dir_ci(const char *rel, char *found, size_t n) {
+    snprintf(found, n, "%s", rt_game_dir);
+    char parts[256];
+    snprintf(parts, sizeof parts, "%s", rel);
+    for (char *part = strtok(parts, "/"); part; part = strtok(NULL, "/")) {
+        DIR *d = opendir(found);
+        if (!d) return NULL;
+        struct dirent *e;
+        int hit = 0;
+        while ((e = readdir(d)))
+            if (!strcasecmp(e->d_name, part)) {
+                size_t l = strlen(found);
+                snprintf(found + l, n - l, "/%s", e->d_name);
+                hit = 1;
+                break;
+            }
+        closedir(d);
+        if (!hit) return NULL;
+    }
+    return opendir(found);
+}
+// Each run gets variables of its own. Left to the game (Script::Execute with none), they would be a temporary set
+// freed when the run ends, and a lambda the file made (an event handler, as SetEventHandler with a {...} => form)
+// would later read freed memory. As for called functions (call_script_s): freed after the run unless a lambda took them.
+static void runner_run(RunnerScript *r) {
+    int depth0 = nlambdas;
+    uint32_t locals = fx->call_this(FNV_SCRIPT_CLONE_LOCALS, r->script, 0, NULL);
+    uint32_t q[4] = {0, locals, 0, 0};
+    fx->call_this(0x005ac1e0u, r->script, 4, q);   // Script::Execute(no reference, these variables)
+    int kept = 0;
+    for (int i = depth0; i < nlambdas; i++)
+        if (lambdas[i].locals == locals) kept = 1;
+    if (locals && !kept) {
+        fx->call_this(FNV_LOCALS_DTOR, locals, 0, NULL);
+        fx->call(FNV_GAME_FREE, 1, &locals);
+    }
+}
+void fme_script_runner_init(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    if (!fx) fx = fme_api();
+    char dir[1200];
+    DIR *d = open_dir_ci("Data/nvse/plugins/scripts", dir, sizeof dir);
+    if (!d) return;
+    static const char *const ons[] = {"gr", "gl", "ng", "ln", "sg", "xm", "xg"};
+    struct dirent *e;
+    char *names[256];
+    int nn = 0;
+    while ((e = readdir(d)) && nn < 256) {
+        size_t l = strlen(e->d_name);
+        if (l > 7 && e->d_name[2] == '_' && !strcasecmp(e->d_name + l - 4, ".txt")) names[nn++] = strdup(e->d_name);
+    }
+    closedir(d);
+    for (int i = 0; i < nn; i++) {
+        char *nm = names[i], on[3] = {(char)tolower((unsigned char)nm[0]), (char)tolower((unsigned char)nm[1]), 0};
+        int known = 0;
+        for (size_t k = 0; k < sizeof ons / sizeof *ons; k++) known |= !strcmp(on, ons[k]);
+        if (!known) {
+            fx->log("script runner: %s: not a moment it runs at, left alone", nm);
+            free(nm);
+            continue;
+        }
+        char path[1500];
+        snprintf(path, sizeof path, "%s/%s", dir, nm);
+        FILE *f = fopen(path, "rb");
+        char *src = NULL;
+        if (f) {
+            fseek(f, 0, SEEK_END);
+            long n = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            if (n >= 0 && (src = malloc((size_t)n + 1))) src[fread(src, 1, (size_t)n, f)] = 0;
+            fclose(f);
+        }
+        const char *text = src && !strncmp(src, "\xef\xbb\xbf", 3) ? src + 3 : src;
+        // the compiler wants a name line; JIP gives the file name as the script's name instead
+        char *named = NULL;
+        if (text) {
+            const char *first = text + strspn(text, " \t\r\n");
+            if (strncasecmp(first, "scn", 3) && strncasecmp(first, "scriptname", 10)) {
+                size_t l = strlen(text);
+                named = malloc(l + 160);
+                int h = snprintf(named, 160, "scn fmeRunner%d_", i);
+                for (const char *q = nm; *q && q < nm + 100 && h < 150; q++)
+                    named[h++] = isalnum((unsigned char)*q) ? *q : '_';
+                named[h++] = '\n';
+                memcpy(named + h, text, l + 1);
+                text = named;
+            }
+        }
+        uint32_t script = text ? fme_script_from_source(text) : 0;
+        free(named);
+        free(src);
+        const char *fme_compile_error_text(void);
+        fx->log("script runner: %s %s%s%s", nm, script ? "compiled" : "did not compile",
+                script || !fme_compile_error_text()[0] ? "" : ": ", script ? "" : fme_compile_error_text());
+        if (script && !strcmp(on, "gr")) {
+            RunnerScript once = {.script = script};
+            snprintf(once.name, sizeof once.name, "%s", nm);
+            runner_run(&once);
+        } else if (script && nrunner_scripts < 256) {
+            RunnerScript *r = &runner_scripts[nrunner_scripts++];
+            snprintf(r->name, sizeof r->name, "%s", nm);
+            memcpy(r->on, on, 3);
+            r->script = script;
+        }
+        free(nm);
+    }
+}
+// after the event handlers of one of the moments: the files for it, in the order they were found
+static void script_runner_event(const char *event) {
+    const char *a = !strcmp(event, "postloadgame")     ? "gl"
+                    : !strcmp(event, "newgame")        ? "ng"
+                    : !strcmp(event, "savegame")       ? "sg"
+                    : !strcmp(event, "exittomainmenu") ? "xm"
+                    : !strcmp(event, "exitgame")       ? "xg"
+                                                       : NULL;
+    if (!a || !nrunner_scripts) return;
+    const char *b = !strcmp(a, "gl") || !strcmp(a, "ng") ? "ln" : "";
+    for (int i = 0; i < nrunner_scripts; i++)
+        if (!strcmp(runner_scripts[i].on, a) || !strcmp(runner_scripts[i].on, b)) {
+            if (getenv("FME_EVENT_TRACE")) fx->log("script runner: %s (%s)", runner_scripts[i].name, event);
+            runner_run(&runner_scripts[i]);
+        }
 }
 uint32_t fme_host_exec(FMEExecute fn, const char *name);   // fme.c
 // GetSecondsPassed inside a called script: the game works it out from the timers of the script being run by its own

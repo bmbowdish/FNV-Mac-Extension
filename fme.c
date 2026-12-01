@@ -715,6 +715,8 @@ void fme_frame(CPU *c) {
         void fme_compile_sources(void);
         CPU saved = *c;
         fme_compile_sources();
+        void fme_script_runner_init(void);
+        fme_script_runner_init();   // JIP's script runner files (fme_expr.c)
         *c = saved;
     }   // mods' source scripts
     if (ready && frame > 300) {
