@@ -32,6 +32,7 @@ typedef struct {
 static Reg reg[0x8000];
 static int reg_ready;
 static char *names_copy;
+int fme_plugin_has(const char *name);   // fme_jip.c: its table also holds some of NVSE's own commands
 static void registry(void) {
     if (reg_ready) return;
     reg_ready = 1;
@@ -41,8 +42,9 @@ static void registry(void) {
         r->owner = "NVSE";
         r->known = 1;
         r->lang = nvse_cmds[i].kind == 1 || nvse_cmds[i].kind == 3;   // compiled by NVSE's expression compiler
-        r->native =
-            nvse_cmds[i].kind == 2 || nvse_native_lookup(nvse_cmds[i].name, nvse_cmds[i].op, nvse_cmds[i].kind) != NULL;
+        r->native = nvse_cmds[i].kind == 2 ||
+                    nvse_native_lookup(nvse_cmds[i].name, nvse_cmds[i].op, nvse_cmds[i].kind) != NULL ||
+                    fme_plugin_has(nvse_cmds[i].name);
     }
     for (unsigned op = 0x7f00; op < 0x8000; op++) {
         reg[op].name = "FME command";
