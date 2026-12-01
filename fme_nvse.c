@@ -81,7 +81,8 @@ static double num(const FMEArg *a) {
 MATH1(c_exp, exp(x))
 MATH1(c_log10, log10(x))
 MATH1(c_floor, floor(x))
-MATH1(c_ceil, ceil(x)) MATH1(c_sinh, sinh(x)) MATH1(c_cosh, cosh(x)) MATH1(c_tanh, tanh(x)) MATH1(c_dsin, sin(x *D2R))
+MATH1(c_ceil, ceil(x))
+MATH1(c_sinh, sinh(x)) MATH1(c_cosh, cosh(x)) MATH1(c_tanh, tanh(x)) MATH1(c_dsin, sin(x *D2R))
     MATH1(c_dcos, cos(x *D2R)) MATH1(c_dtan, tan(x *D2R)) MATH1(c_dasin, asin(x) / D2R) MATH1(c_dacos, acos(x) / D2R)
         MATH1(c_datan, atan(x) / D2R) MATH1(c_dsinh, sinh(x *D2R)) MATH1(c_dcosh, cosh(x *D2R))
             MATH1(c_dtanh, tanh(x *D2R)) MATH2(c_pow, pow(x, y)) MATH2(c_fmod, y != 0 ? x - y * floor(x / y) : 0)
@@ -104,7 +105,8 @@ MATH1(c_ceil, ceil(x)) MATH1(c_sinh, sinh(x)) MATH1(c_cosh, cosh(x)) MATH1(c_tan
 BITS2(c_lshift, y < 32 ? x << y : 0)
 BITS2(c_rshift, y < 32 ? x >> y : 0)
 BITS2(c_and, x &y)
-BITS2(c_or, x | y) BITS2(c_xor, x ^ y) BITS2(c_clearbit, y < 32 ? x & ~(1u << y) : x)
+BITS2(c_or, x | y)
+BITS2(c_xor, x ^ y) BITS2(c_clearbit, y < 32 ? x & ~(1u << y) : x)
     BITS2(c_setbit, y < 32 ? x | (1u << y) : x) static int c_not(const FMECall *c, double *r) {
     ARGS(1);
     *r = (double)(uint32_t)~(uint32_t)(int64_t)num(&a[0]);
@@ -323,6 +325,23 @@ static int c_stub(const FMECall *c, double *r) {
     }
     return 1;
 }
+// DecompileScript: left out on purpose (it needs a decompiler for compiled scripts). A script that calls it gets
+// nothing, so every call says so in the log, the console and the corner of the screen, and the first one of a session
+// in a message box as well. Still counted as missing in the compatibility report.
+static int c_decompile_refused(const FMECall *c, double *r) {
+    void fme_message_box(const char *text);
+    void fme_corner_message_ex(const char *text, const char *icon, const char *sound, float secs);
+    char who[64] = "the console", msg[400];
+    if (c->script) snprintf(who, sizeof who, "script %08X", rds32(c->script + 0xc));
+    snprintf(msg, sizeof msg, "DecompileScript is NOT SUPPORTED by this port: no file was written (called by %s).",
+             who);
+    fx->log("ERROR: %s", msg);
+    fx->console_print("ERROR: %s", msg);
+    fme_corner_message_ex(msg, NULL, NULL, 8.0f);
+    static int boxed;
+    if (!boxed++) fme_message_box(msg);
+    return c_stub(c, r);
+}
 static int c_plugin_stub(const FMECall *c, double *r) {
     return c_stub(c, r);
 }
@@ -517,7 +536,8 @@ void fme_nvse_init(void) {
         int np = d->kind == 0 ? d->np : 0;   // other parsers: phase 3 (NVSE's expression compiler)
         for (int k = 0; k < np; k++)
             p[k] = (FMEParam){"", d->p[k] & 0x7f, (d->p[k] & 0x80) != 0};
-        FMECommand cmd = {d->name, d->alias, "", d->ref, np, p, fn ? fn : c_stub, d->op};
+        FMEExecute run = fn ? fn : !strcmp(d->name, "DecompileScript") ? c_decompile_refused : c_stub;
+        FMECommand cmd = {d->name, d->alias, "", d->ref, np, p, run, d->op};
         if (fx->register_command(&cmd)) {
             n++;
             if (fn)
