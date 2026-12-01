@@ -304,7 +304,8 @@ int fme_compat_scan(const char *path, FMECompat *out) {
         if (nmiss) {
             qsort(miss, (size_t)nmiss, sizeof miss[0], by_calls);
             P("\nMost used missing commands:\n");
-            for (int i = 0; i < nmiss && i < 14; i++) {
+            int most = getenv("FME_COMPAT_ALL") ? nmiss : 14;   // the whole list for whoever is writing them
+            for (int i = 0; i < nmiss && i < most; i++) {
                 unsigned op = miss[i][0];
                 if (reg[op].known)
                     P("  %s (%s) x%u\n", reg[op].name[0] ? reg[op].name : "(unnamed)", reg[op].owner, miss[i][1]);

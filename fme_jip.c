@@ -2776,6 +2776,41 @@ c_hitflag(const FMECall *c,
     return 1;
 }
 
+// SetWeaponOut on/off (on an actor): the weapon drawn or put away (Actor::SetWantsWeaponOut 0x8a6840)
+static int c_setweaponout(const FMECall *c, double *r) {
+    ARGS(1);
+    if (!is_actor(c->this_obj)) return 1;
+    uint32_t on = a[0].u != 0;
+    fx->call_this(0x008a6840u, c->this_obj, 1, &on);
+    return 1;
+}
+// GetAshPileSource (on an ash pile, an activator): the actor it was. The pile keeps it in its extra data of type 0x89,
+// at +0xc.
+static int c_getashpilesource(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t ref = c->this_obj, base = ref >= 0x10000 ? rds32(ref + 0x20) : 0;
+    if (!base || rds8(base + 4) != 21) return 1;   // base form: an activator
+    uint32_t type = 0x89, x = fx->call_this(0x00410220u, ref + 0x44, 1, &type), src = x ? rds32(x + 0xc) : 0;
+    if (src >= 0x10000) ret_id(r, src);
+    return 1;
+}
+// GetDroppedRefs (on an actor): an array of the references the actor has dropped (its extra data of type 0x3a: a list
+// {reference, next} at +0xc); nothing when there are none
+static int c_getdroppedrefs(const FMECall *c, double *r) {
+    *r = 0;
+    if (!is_actor(c->this_obj)) return 1;
+    uint32_t type = 0x3a, x = fx->call_this(0x00410220u, c->this_obj + 0x44, 1, &type), id = 0;
+    for (uint32_t node = x ? x + 0xc : 0; node; node = rds32(node + 4)) {
+        uint32_t ref = rds32(node);
+        if (ref < 0x10000) continue;
+        if (!id) id = fme_arr_new(ARR_ARRAY, mod_of(c));
+        Val v = {.type = V_FORM, .form = FORM_ID(ref)};
+        fme_arr_push(id, &v);
+    }
+    *r = id;
+    return 1;
+}
+
 // name, what it returns (0 number, 1 form, 2 string, 3 array), parameter types (hex: the game's type IDs, +0x80
 // optional), code
 static const struct {
@@ -2814,6 +2849,9 @@ static const struct {
     {"IsComponentLoaded", 0, "00", c_componentloaded},
     {"GetUIString", 2, "00", c_getuistring},
     {"ClickMenuButton", 0, "0081", c_clickmenubutton},
+    {"SetWeaponOut", 0, "01", c_setweaponout},
+    {"GetAshPileSource", 1, "", c_getashpilesource},
+    {"GetDroppedRefs", 3, "", c_getdroppedrefs},
     {"LNGetName", 2, "bd", c_lngetname},
     {"GetObjectDimensions", 0, "08", c_dimensions},
     {"GetPickupSound", 1, "3d", c_pickupsound},
