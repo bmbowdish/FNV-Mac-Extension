@@ -492,6 +492,10 @@ void fme_on_load_game(CPU *c) {
     void fme_pc_reset(void);
     load_epoch++;
     fme_pc_reset();   // NVSE's per-mod player controls start over (fme_nvse_controls.c)
+    {
+        void fme_events_on_load(void);
+        fme_events_on_load();   // the handlers SetEventHandlerAlt set are gone (fme_expr.c)
+    }
     fme_cosave_on_load(c);
 }   // hooks.txt: BGSSaveLoadGame::LoadGame(name, ...)
 #define NSEEN 4096

@@ -3256,6 +3256,7 @@ double fme_run_function_script(uint32_t s) {
 // other form. A form list as either filter stands for a handler per entry.
 #include <pthread.h>
 enum { PRI_ANY = 0, PRI_DEFAULT = 1, PRI_MAX = 9999, PRI_MIN = -9999 };
+enum { NFILTERS = 16 };   // filter 0 and one for each of the 15 arguments an event can have
 typedef struct {
     char name[64];      // the event, by its first name when it has two
     uint32_t handler;   // the script's form id
@@ -3263,6 +3264,9 @@ typedef struct {
     uint32_t first, second;   // form ids, 0: no filter
     uint32_t seq;             // when it was set
     uint8_t removed;          // taken out while events were being handled: skipped, dropped afterwards
+    uint8_t alt;              // set by SetEventHandlerAlt: gone when a save loads
+    uint16_t filtered;        // which numbered filters it has (bit n: filter n)
+    Val filter[NFILTERS];     // SetEventHandlerAlt's n::value: 0 the calling reference, n the event's nth argument
 } Handler;
 static Handler handlers[1024];
 static int nhandlers, handling;   // handling: events being handled now (the list is not compacted meanwhile)
@@ -3302,6 +3306,58 @@ static const struct {
     {"onreset", NULL, 0x80000000u},
 };
 #define NGAME_EVENTS (sizeof game_events / sizeof game_events[0])
+// NVSE's other events. OnActivate and the ones below it have no source in the port yet: a handler can be set and is
+// listed, and never runs.
+static const char *const other_events[] = {
+    "onactivate",
+    "ondropitem",
+    "exitgame",
+    "exittomainmenu",
+    "loadgame",
+    "savegame",
+    "qqq",
+    "postloadgame",
+    "runtimescripterror",
+    "deletegame",
+    "renamegame",
+    "renamenewgame",
+    "newgame",
+    "deletegamename",
+    "renamegamename",
+    "renamenewgamename",
+    "preloadgame",
+    "nvsetestevent",
+    "onapplyimod",
+    "onremoveimod",
+    "onlockbroken",
+    "onlockpicksuccess",
+    "onlockpickbroken",
+    "onunlock",
+    "onterminalhacked",
+    "onterminalhackfailed",
+    "onrepair",
+    "ondisable",
+    "onenable",
+    "onrefset3d",
+    "onrefunset3d",
+    "onrefattach",
+    "oncellattach",
+    "oncelldetach",
+    "oncellrefsloaded",
+};
+#define NOTHER_EVENTS (sizeof other_events / sizeof other_events[0])
+static char user_events[256][64];   // events scripts made, lower case, in the order they first got a handler
+static int nuser_events;
+static int other_event_named(const char *name) {
+    for (size_t i = 0; i < NOTHER_EVENTS; i++)
+        if (!strcasecmp(other_events[i], name)) return (int)i;
+    return -1;
+}
+static int user_event_named(const char *name) {
+    for (int i = 0; i < nuser_events; i++)
+        if (!strcasecmp(user_events[i], name)) return i;
+    return -1;
+}
 static uint32_t game_events_in_use;   // masks with a handler: the game's marks of other events are passed by
 static int game_event_named(const char *name) {
     for (size_t i = 0; i < NGAME_EVENTS; i++)
@@ -3309,16 +3365,48 @@ static int game_event_named(const char *name) {
             return (int)i;
     return -1;
 }
-// an event's name as the list keeps it
+// an event's name as the list keeps it: NVSE's own name for it, or the script's in lower case
 static const char *event_key(const char *name) {
     int g = game_event_named(name);
-    return g >= 0 ? game_events[g].name : name;
+    if (g >= 0) return game_events[g].name;
+    g = other_event_named(name);
+    if (g >= 0) return other_events[g];
+    g = user_event_named(name);
+    return g >= 0 ? user_events[g] : name;
+}
+static int event_exists(const char *name) {
+    return game_event_named(name) >= 0 || other_event_named(name) >= 0 || user_event_named(name) >= 0;
+}
+// an event made by scripts (it takes whatever arguments it is sent, and scripts may send it); nvsetestevent is NVSE's
+// one own event scripts may send too
+static int event_is_users(const char *name) {
+    return game_event_named(name) < 0 && other_event_named(name) < 0;
+}
+static void event_made(const char *name) {
+    if (event_exists(name) || nuser_events >= 256) return;
+    char *d = user_events[nuser_events++];
+    snprintf(d, 64, "%s", name);
+    for (; *d; d++)
+        *d = (char)tolower((unsigned char)*d);
+}
+static void filter_free(Handler *h) {
+    for (int i = 0; i < NFILTERS; i++)
+        if ((h->filtered >> i) & 1) fme_val_free(&h->filter[i]);
+    h->filtered = 0;
+}
+static Val val_copy(const Val *v) {
+    Val c = *v;
+    if (v->type == V_STR) c.s = strdup(v->s ? v->s : "");
+    return c;
 }
 static void handlers_changed(void) {
     if (!handling) {
         int n = 0;
         for (int i = 0; i < nhandlers; i++)
-            if (!handlers[i].removed) handlers[n++] = handlers[i];
+            if (!handlers[i].removed)
+                handlers[n++] = handlers[i];
+            else
+                filter_free(&handlers[i]);
         nhandlers = n;
     }
     game_events_in_use = 0;
@@ -3335,8 +3423,10 @@ static int is_form_list(uint32_t id) {
     return f && FORM_TYPE(f) == FT_FORM_LIST;
 }
 
-// What a SetEventHandler / RemoveEventHandler call describes. 0: the arguments don't make a handler.
-static int handler_args(const EV *a, int na, Handler *h, int priority) {
+// What a SetEventHandler / SetEventHandlerAlt / RemoveEventHandler call describes. 0: the arguments don't make a
+// handler. Named filters ("first", "second") are SetEventHandler's and numbered ones SetEventHandlerAlt's;
+// RemoveEventHandler takes both. A numbered filter's value is a number, a form, a string or an array.
+static int handler_args(const EV *a, int na, Handler *h, int priority, int named, int numbered) {
     memset(h, 0, sizeof *h);
     if (na < 2 || a[0].t != T_STR || a[1].t != T_FORM || !a[1].form) return 0;
     snprintf(h->name, sizeof h->name, "%s", event_key(a[0].s));
@@ -3345,19 +3435,54 @@ static int handler_args(const EV *a, int na, Handler *h, int priority) {
     for (int i = 2; i < na; i++) {
         if (a[i].t != T_PAIR || !a[i].a || !a[i].b) continue;
         const EV *key = a[i].a, *v = a[i].b;
-        if (key->t != T_STR) continue;   // numbered filters belong to SetEventHandlerAlt
-        if (!strcasecmp(key->s, "priority"))
-            h->priority = (int)to_num(v);
-        else if (!strcasecmp(key->s, "ref") || !strcasecmp(key->s, "first"))
-            h->first = v->t == T_FORM ? v->form : 0;
-        else if (!strcasecmp(key->s, "object") || !strcasecmp(key->s, "second"))
-            h->second = v->t == T_FORM ? v->form : 0;
-        // any other name: NVSE reports it and carries on
+        if (key->t == T_STR) {
+            if (!strcasecmp(key->s, "priority")) {
+                h->priority = (int)to_num(v);
+                continue;
+            }
+            if (!named) {   // "String filter keys are not allowed for this function"
+                filter_free(h);
+                return 0;
+            }
+            if (!strcasecmp(key->s, "ref") || !strcasecmp(key->s, "first"))
+                h->first = v->t == T_FORM ? v->form : 0;
+            else if (!strcasecmp(key->s, "object") || !strcasecmp(key->s, "second"))
+                h->second = v->t == T_FORM ? v->form : 0;
+            continue;   // any other name: NVSE reports it and carries on
+        }
+        if (!numbered) continue;   // "Int filter keys are not allowed for this function": reported, carried on
+        int index = (int)to_num(key);
+        if (index < 0 || index >= NFILTERS) {
+            filter_free(h);
+            return 0;
+        }
+        if ((h->filtered >> index) & 1) continue;   // the same index twice: the first stays
+        Val f = to_val(v);
+        if (f.type == V_NONE) continue;
+        h->filter[index] = val_copy(&f);
+        h->filtered |= (uint16_t)(1u << index);
     }
     return 1;
 }
+static int vals_same(const Val *x, const Val *y) {
+    if (x->type != y->type) return 0;
+    switch (x->type) {
+    case V_NUM: return x->n == y->n;
+    case V_FORM: return x->form == y->form;
+    case V_STR: return !strcasecmp(x->s ? x->s : "", y->s ? y->s : "");
+    case V_ARR: return x->arr == y->arr;
+    }
+    return 1;
+}
+static int filters_same(const Handler *x, const Handler *y) {
+    if (x->filtered != y->filtered) return 0;
+    for (int i = 0; i < NFILTERS; i++)
+        if (((x->filtered >> i) & 1) && !vals_same(&x->filter[i], &y->filter[i])) return 0;
+    return 1;
+}
 static int handler_same(const Handler *x, const Handler *y) {
-    return x->handler == y->handler && x->first == y->first && x->second == y->second && !strcasecmp(x->name, y->name);
+    return x->handler == y->handler && x->first == y->first && x->second == y->second &&
+           !strcasecmp(x->name, y->name) && filters_same(x, y);
 }
 static int handler_add(const Handler *h, int level);
 static int handler_remove(const Handler *h, int level);
@@ -3368,7 +3493,7 @@ static int for_each_in_list(const Handler *h, int second, int level, int (*each)
     for (uint32_t node = list ? LIST_FIRST_NODE(list) : 0; node; node = rds32(node + 4)) {
         uint32_t f = rds32(node);
         if (!f) continue;
-        Handler one = *h;
+        Handler one = *h;   // (its numbered filters stay h's: each() copies what it keeps)
         *(second ? &one.second : &one.first) = FORM_ID(f);
         n += each(&one, level + 1);
     }
@@ -3385,9 +3510,22 @@ static int handler_add(const Handler *h, int level) {
             return 1;
         }
     if (nhandlers >= (int)(sizeof handlers / sizeof handlers[0])) return 0;
-    handlers[nhandlers] = *h;
-    handlers[nhandlers++].seq = ++handler_seq;
+    event_made(h->name);
+    Handler *n = &handlers[nhandlers++];
+    *n = *h;
+    snprintf(n->name, sizeof n->name, "%s", event_key(h->name));
+    for (int i = 0; i < NFILTERS; i++)
+        if ((h->filtered >> i) & 1) n->filter[i] = val_copy(&h->filter[i]);
+    n->seq = ++handler_seq;
     handlers_changed();
+    return 1;
+}
+// a description's numbered filters cover a handler's when the handler has each of them with the same value (NVSE also
+// looks inside array filters here; an array filter is covered only by the same array)
+static int filters_cover(const Handler *h, const Handler *x) {
+    for (int i = 0; i < NFILTERS; i++)
+        if (((h->filtered >> i) & 1) && (!((x->filtered >> i) & 1) || !vals_same(&h->filter[i], &x->filter[i])))
+            return 0;
     return 1;
 }
 // every handler the description covers: the script, and the filters it names (a handler with more filters is covered
@@ -3401,6 +3539,7 @@ static int handler_remove(const Handler *h, int level) {
         if (x->removed || x->handler != h->handler || strcasecmp(x->name, h->name)) continue;
         if (h->priority != PRI_ANY && x->priority != h->priority) continue;
         if ((h->first && h->first != x->first) || (h->second && h->second != x->second)) continue;
+        if (!filters_cover(h, x)) continue;
         x->removed = 1;
         n++;
     }
@@ -3423,6 +3562,65 @@ static int handlers_for(const char *name, int *out, int max) {
         }
     return n;
 }
+static uint32_t permanent_base(uint32_t ref);
+// A form against a form filter, as NVSE matches them: the same form; a form of the filter's list; a reference whose
+// base form is the filter (not for an argument that is a base form by declaration, which the port doesn't know: taken
+// as a reference when it is one). A list as the form matches when every form of it does.
+static int form_matches(uint32_t form_id, uint32_t filter_id, int level) {
+    if (form_id == filter_id) return 1;
+    uint32_t form = form_id ? fx->lookup_form(form_id) : 0, filter = filter_id ? fx->lookup_form(filter_id) : 0;
+    if (!form || !filter || level > 100) return 0;
+    if (FORM_TYPE(form) == FT_FORM_LIST) {
+        for (uint32_t node = LIST_FIRST_NODE(form); node; node = rds32(node + 4))
+            if (rds32(node) && !form_matches(FORM_ID(rds32(node)), filter_id, level + 1)) return 0;
+        return 1;
+    }
+    if (FORM_TYPE(filter) == FT_FORM_LIST) {
+        for (uint32_t node = LIST_FIRST_NODE(filter); node; node = rds32(node + 4))
+            if (rds32(node) && form_matches(form_id, FORM_ID(rds32(node)), level + 1)) return 1;
+        return 0;
+    }
+    if (FORM_TYPE(form) >= FT_REFR && FORM_TYPE(form) <= FT_LAST_REF) {
+        uint32_t base = permanent_base(form);
+        return base && FORM_ID(base) == filter_id;
+    }
+    return 0;
+}
+static int arrays_equal(uint32_t x, uint32_t y) {
+    Arr *p = fme_arr(x), *q = fme_arr(y);
+    if (!p || !q || p->kind != q->kind || p->n != q->n) return 0;
+    for (uint32_t i = 0; i < p->n; i++)
+        if (!vals_same(&p->el[i].key, &q->el[i].key) || !vals_same(&p->el[i].v, &q->el[i].v)) return 0;
+    return 1;
+}
+static int value_matches(const Val *filter, const Val *arg) {
+    switch (filter->type) {
+    case V_NUM: return (float)filter->n == (float)arg->n;
+    case V_FORM: return form_matches(arg->form, filter->form, 0);
+    case V_STR: return !strcasecmp(filter->s ? filter->s : "", arg->s ? arg->s : "");
+    case V_ARR: return arg->arr && arrays_equal(arg->arr, filter->arr);
+    }
+    return 1;
+}
+// The numbered filters against the calling reference and the event's arguments. A filter of the argument's kind has
+// to match it; an array filter of another kind is a set of values, one of which has to. A filter past the last
+// argument, or of the wrong kind, fails (NVSE reports those).
+static int filters_match(const Handler *h, uint32_t this_ref_id, const Val *args, int nargs) {
+    for (int i = 0; i < NFILTERS; i++) {
+        if (!((h->filtered >> i) & 1)) continue;
+        if (i > nargs) return 0;
+        Val this_arg = {.type = V_FORM, .form = this_ref_id};
+        const Val *arg = i ? &args[i - 1] : &this_arg, *f = &h->filter[i];
+        if (f->type == arg->type && value_matches(f, arg)) continue;
+        if (f->type != V_ARR) return 0;
+        Arr *set = fme_arr(f->arr);
+        int found = 0;
+        for (uint32_t k = 0; set && k < set->n && !found; k++)
+            found = set->el[k].v.type == arg->type && value_matches(&set->el[k].v, arg);
+        if (!found) return 0;
+    }
+    return 1;
+}
 static void run_handler(int i, const char *event, EV *args, int nargs, uint32_t this_obj) {
     if (event_depth < 32) event_stack[event_depth] = event;
     event_depth++;
@@ -3431,46 +3629,344 @@ static void run_handler(int i, const char *event, EV *args, int nargs, uint32_t 
     event_depth--;
 }
 
-static int c_seteventhandler(const FMECall *c, double *r) {
+static int priority_ok(int p) {
+    return p <= PRI_MAX && p >= PRI_MIN;
+}
+static int set_handler(const FMECall *c, double *r, int alt) {
     ARGS(19, 0);
     Handler h;
-    if (handler_args(a, na, &h, PRI_DEFAULT) && h.priority != PRI_ANY && h.priority <= PRI_MAX && h.priority >= PRI_MIN)
-        *r = handler_add(&h, 0);
+    if (handler_args(a, na, &h, PRI_DEFAULT, !alt, alt)) {
+        h.alt = (uint8_t)alt;
+        if (h.priority != PRI_ANY && priority_ok(h.priority)) *r = handler_add(&h, 0);
+        filter_free(&h);
+    }
     DONE;
+}
+static int c_seteventhandler(const FMECall *c, double *r) {
+    return set_handler(c, r, 0);
+}
+static int c_seteventhandleralt(const FMECall *c, double *r) {
+    return set_handler(c, r, 1);
 }
 static int c_removeeventhandler(const FMECall *c, double *r) {
     ARGS(19, 0);
     Handler h;
-    if (handler_args(a, na, &h, PRI_ANY) && h.priority <= PRI_MAX && h.priority >= PRI_MIN) *r = handler_remove(&h, 0);
+    if (handler_args(a, na, &h, PRI_ANY, 1, 1)) {
+        if (priority_ok(h.priority)) *r = handler_remove(&h, 0);
+        filter_free(&h);
+    }
     DONE;
 }
+static EV ev_of_val(const Val *v) {
+    return v->type == V_FORM  ? ev_form(v->form)
+           : v->type == V_STR ? ev_str(v->s)
+           : v->type == V_ARR ? ev_arr(v->arr)
+                              : ev_num(v->n);
+}
+// An event's handlers called with these arguments, on this reference. "first" and "second" filter the first two
+// arguments when those are forms.
+static void dispatch(const char *name, uint32_t this_obj, const Val *args, int nargs) {
+    int order[256], n = handlers_for(name, order, 256);
+    uint32_t this_id = this_obj ? FORM_ID(this_obj) : 0;
+    handling++;
+    for (int k = 0; k < n; k++) {
+        const Handler *h = &handlers[order[k]];
+        if (h->removed) continue;
+        if (h->first && (nargs < 1 || args[0].type != V_FORM || !form_matches(args[0].form, h->first, 0))) continue;
+        if (h->second && (nargs < 2 || args[1].type != V_FORM || !form_matches(args[1].form, h->second, 0))) continue;
+        if (!filters_match(h, this_id, args, nargs)) continue;
+        EV ev[15];
+        for (int i = 0; i < nargs; i++)
+            ev[i] = ev_of_val(&args[i]);
+        run_handler(order[k], name, ev, nargs, this_obj);
+    }
+    handling--;
+    handlers_changed();
+}
+static const char *mod_file_name(uint8_t mod) {
+    uint32_t dh = rds32(0x011c3f2cu), file = dh && mod < 255 ? rds32(dh + 0x21c + 4u * mod) : 0;
+    return file ? (const char *)gp(file + 0x20) : "NVSE";
+}
+// DispatchEvent "name" [string map] [sender]: an event of scripts' own, its handlers called with one string map: the
+// given one (or a new one) with eventName and eventSender (the sending mod's file, unless a sender is named) added.
+// 1 also when nothing listens; 0 for one of NVSE's own events or a map that isn't a string map.
 static int c_dispatchevent(const FMECall *c, double *r) {
     ARGS(3, 0);
     if (!na || a[0].t != T_STR) {
         DONE;
     }
-    int order[256], n = handlers_for(event_key(a[0].s), order, 256);
+    const char *name = event_key(a[0].s);
+    if (!event_exists(name)) {
+        *r = 1;   // no handler was ever set for it
+        DONE;
+    }
+    if (!event_is_users(name)) {
+        DONE;
+    }
+    uint32_t map = 0;
+    if (na > 1) {
+        Arr *given = arr_of(&a[1]);
+        if (!given || given->kind != ARR_STRINGMAP) {
+            DONE;
+        }
+        map = a[1].arr;
+    } else {
+        map = fme_arr_new(ARR_STRINGMAP, x.mod);
+    }
+    Val key = {.type = V_STR, .s = (char *)"eventName"}, val = {.type = V_STR, .s = a[0].s};
+    fme_arr_set(map, &key, &val);
+    key.s = (char *)"eventSender";
+    val.s = na > 2 && a[2].t == T_STR ? a[2].s : (char *)mod_file_name(x.mod);
+    fme_arr_set(map, &key, &val);
+    // NVSE compares "first" with the map itself here, so a handler with a "first" or "second" filter never runs
+    Val arg = {.type = V_ARR, .arr = map};
+    int order[256], n = handlers_for(name, order, 256);
     handling++;
     for (int k = 0; k < n; k++) {
-        if (handlers[order[k]].removed) continue;
-        uint32_t m = fme_arr_new(ARR_STRINGMAP, x.mod);
-        Arr *src = na > 1 ? arr_of(&a[1]) : NULL;
-        for (uint32_t e = 0; src && e < src->n; e++)
-            if (src->el[e].key.type == V_STR) fme_arr_set(m, &src->el[e].key, &src->el[e].v);
-        Val key = {.type = V_STR, .s = (char *)"eventName"}, val = {.type = V_STR, .s = a[0].s};
-        fme_arr_set(m, &key, &val);
-        if (na > 2 && a[2].t == T_STR) {
-            key.s = (char *)"eventSender";
-            val.s = a[2].s;
-            fme_arr_set(m, &key, &val);
-        }
-        EV arg = ev_arr(m);
-        run_handler(order[k], handlers[order[k]].name, &arg, 1, c->this_obj);
+        const Handler *h = &handlers[order[k]];
+        if (h->removed || h->first || h->second || !filters_match(h, 0, &arg, 1)) continue;
+        EV ev = ev_arr(map);
+        run_handler(order[k], name, &ev, 1, 0);
     }
     handling--;
     handlers_changed();
-    *r = 1;   // dispatched, whether or not anything listens (as on Windows)
+    *r = 1;
     DONE;
+}
+// DispatchEventAlt "name" [up to 15 arguments]: the handlers get the arguments one by one, and the calling reference.
+// 1 when the event has never had a handler; 0 for an event scripts may not send.
+static int c_dispatcheventalt(const FMECall *c, double *r) {
+    ARGS(16, 0);
+    if (!na || a[0].t != T_STR) {
+        DONE;
+    }
+    const char *name = event_key(a[0].s);
+    if (!event_exists(name)) {
+        *r = 1;
+        DONE;
+    }
+    if (!event_is_users(name) && strcasecmp(name, "nvsetestevent")) {
+        DONE;
+    }
+    Val args[15];
+    for (int i = 1; i < na; i++)
+        args[i - 1] = to_val(&a[i]);
+    dispatch(name, c->this_obj, args, na - 1);
+    *r = 1;
+    DONE;
+}
+// what a script hears of the event it is handling (GetCurrentEventName, fme_nvse_strings.c)
+const char *fme_current_event(void) {
+    return event_depth > 0 && event_depth <= 32 ? event_stack[event_depth - 1] : "";
+}
+
+// ---- asking about handlers ----
+// A handler as scripts see it: [script, filters], the filters a string map of "first", "second" and the numbered ones
+// by their number as text.
+static uint32_t handler_as_array(const Handler *h, uint8_t mod) {
+    uint32_t arr = fme_arr_new(ARR_ARRAY, mod), filters = fme_arr_new(ARR_STRINGMAP, mod);
+    Val v = {.type = V_FORM, .form = h->handler};
+    fme_arr_push(arr, &v);
+    if (h->first) {
+        Val k = {.type = V_STR, .s = (char *)"first"}, f = {.type = V_FORM, .form = h->first};
+        fme_arr_set(filters, &k, &f);
+    }
+    if (h->second) {
+        Val k = {.type = V_STR, .s = (char *)"second"}, f = {.type = V_FORM, .form = h->second};
+        fme_arr_set(filters, &k, &f);
+    }
+    for (int i = 0; i < NFILTERS; i++)
+        if ((h->filtered >> i) & 1) {
+            char n[8];
+            snprintf(n, sizeof n, "%d", i);
+            Val k = {.type = V_STR, .s = n};
+            fme_arr_set(filters, &k, &h->filter[i]);
+        }
+    v = (Val){.type = V_ARR, .arr = filters};
+    fme_arr_push(arr, &v);
+    return arr;
+}
+static void value_text(const Val *v, char *out, size_t cap) {
+    if (v->type == V_FORM)
+        snprintf(out, cap, "%08X", v->form);
+    else if (v->type == V_STR)
+        snprintf(out, cap, "\"%s\"", v->s ? v->s : "");
+    else if (v->type == V_ARR)
+        snprintf(out, cap, "array %u", v->arr);
+    else
+        snprintf(out, cap, "%g", v->n);
+}
+static void filters_text(const Handler *h, char *out, size_t cap) {
+    size_t o = 0;
+    out[0] = 0;
+    if (h->first) o += (size_t)snprintf(out + o, cap - o, "\"first\"::%08X", h->first);
+    if (h->second && o < cap) o += (size_t)snprintf(out + o, cap - o, "%s\"second\"::%08X", o ? ", " : "", h->second);
+    for (int i = 0; i < NFILTERS && o < cap; i++)
+        if ((h->filtered >> i) & 1) {
+            char v[160];
+            value_text(&h->filter[i], v, sizeof v);
+            o += (size_t)snprintf(out + o, cap - o, "%s%d::%s", o ? ", " : "", i, v);
+        }
+    if (!o) snprintf(out, cap, "(None)");
+}
+// What DumpEventHandlers and GetEventHandlers take: [event] [script] [priority] [arguments an event might come with].
+// With arguments, only the handlers whose numbered filters would let that event through are given.
+typedef struct {
+    const char *event;   // NULL: every event
+    uint32_t script;
+    int priority;
+    Val args[15];
+    int nargs;
+    uint32_t this_id;
+    int ok;
+} HandlerQuery;
+static HandlerQuery handler_query(const FMECall *c, const EV *a, int na) {
+    HandlerQuery q = {.priority = PRI_ANY, .ok = 1, .this_id = c->this_obj ? FORM_ID(c->this_obj) : 0};
+    if (na > 0 && a[0].t == T_STR && a[0].s[0]) {
+        q.event = event_key(a[0].s);
+        if (!event_exists(q.event)) q.ok = 0;   // an event nobody knows
+    }
+    if (na > 1 && a[1].t == T_FORM) q.script = a[1].form;
+    if (na > 2) q.priority = (int)to_num(&a[2]);
+    for (int i = 3; i < na && q.nargs < 15; i++)
+        q.args[q.nargs++] = to_val(&a[i]);
+    if (!q.event && q.nargs) q.ok = 0;   // arguments need an event to go with
+    return q;
+}
+static int query_takes(const HandlerQuery *q, const Handler *h) {
+    return !h->removed && (!q->script || q->script == h->handler) &&
+           (!q->nargs || filters_match(h, q->this_id, q->args, q->nargs));
+}
+static int c_dumpeventhandlers(const FMECall *c, double *r) {
+    ARGS(18, 0);
+    HandlerQuery q = handler_query(c, a, na);
+    if (!q.ok) {
+        DONE;
+    }
+    fx->console_print("DumpEventHandlers >> Beginning dump.");
+    for (int pass = 0; pass < (int)(NGAME_EVENTS + NOTHER_EVENTS) + nuser_events; pass++) {
+        const char *name = pass < (int)NGAME_EVENTS ? game_events[pass].name
+                           : pass < (int)(NGAME_EVENTS + NOTHER_EVENTS)
+                               ? other_events[pass - (int)NGAME_EVENTS]
+                               : user_events[pass - (int)(NGAME_EVENTS + NOTHER_EVENTS)];
+        if (q.event && strcasecmp(q.event, name)) continue;
+        fx->console_print("== Dumping for event %s ==", name);
+        int order[256], n = handlers_for(name, order, 256);
+        for (int k = 0; k < n; k++) {
+            const Handler *h = &handlers[order[k]];
+            if ((q.priority != PRI_ANY && h->priority != q.priority) || !query_takes(&q, h)) continue;
+            char f[512];
+            filters_text(h, f, sizeof f);
+            fx->console_print(">> Priority: %i, handler: %08X, filters: %s", h->priority, h->handler, f);
+        }
+    }
+    DONE;
+}
+// One event's handlers: with a priority, an array of them (a handler the query leaves out leaves a gap); without, a
+// map from each priority that has any to such an array.
+static uint32_t event_handlers_array(const HandlerQuery *q, const char *name, uint8_t mod) {
+    int order[256], n = handlers_for(name, order, 256);
+    uint32_t result = fme_arr_new(q->priority != PRI_ANY ? ARR_ARRAY : ARR_MAP, mod);
+    for (int k = 0; k < n;) {
+        int priority = handlers[order[k]].priority, at = 0;
+        uint32_t group = q->priority != PRI_ANY ? result : fme_arr_new(ARR_ARRAY, mod);
+        for (; k < n && handlers[order[k]].priority == priority; k++, at++) {
+            const Handler *h = &handlers[order[k]];
+            if ((q->priority != PRI_ANY && priority != q->priority) || !query_takes(q, h)) continue;
+            Val key = {.type = V_NUM, .n = at}, v = {.type = V_ARR, .arr = handler_as_array(h, mod)};
+            fme_arr_set(group, &key, &v);
+        }
+        if (q->priority == PRI_ANY && fme_arr(group)->n) {
+            Val key = {.type = V_NUM, .n = priority}, v = {.type = V_ARR, .arr = group};
+            fme_arr_set(result, &key, &v);
+        }
+    }
+    return result;
+}
+static int c_geteventhandlers(const FMECall *c, double *r) {
+    ARGS(18, 0);
+    HandlerQuery q = handler_query(c, a, na);
+    if (!q.ok) {
+        DONE;
+    }
+    if (q.event) {
+        *r = event_handlers_array(&q, q.event, x.mod);
+        DONE;
+    }
+    uint32_t all = fme_arr_new(ARR_STRINGMAP, x.mod);   // every event there is, by name
+    *r = all;
+    for (int pass = 0; pass < (int)(NGAME_EVENTS + NOTHER_EVENTS) + nuser_events; pass++) {
+        const char *name = pass < (int)NGAME_EVENTS ? game_events[pass].name
+                           : pass < (int)(NGAME_EVENTS + NOTHER_EVENTS)
+                               ? other_events[pass - (int)NGAME_EVENTS]
+                               : user_events[pass - (int)(NGAME_EVENTS + NOTHER_EVENTS)];
+        Val key = {.type = V_STR, .s = (char *)name}, v = {.type = V_ARR, .arr = event_handlers_array(&q, name, x.mod)};
+        fme_arr_set(all, &key, &v);
+    }
+    DONE;
+}
+// IsEventHandlerFirst / IsEventHandlerLast / GetHigherPriorityEventHandlers / GetLowerPriorityEventHandlers
+// "event" script priority [scripts to leave out]: looking from the script's handler at that priority towards the
+// start (first, higher) or the end (last, lower) of the order the event's handlers run in. Other scripts' handlers
+// found on the way: none allowed (first / last), or collected in a map by priority (higher / lower: one handler per
+// priority, the last one seen). Nothing (0) unless the script has a handler at exactly that priority.
+static int walk_handlers(const FMECall *c, double *r, int towards_start, int collect) {
+    ARGS(6, 0);
+    if (na < 3 || a[0].t != T_STR || a[1].t != T_FORM) {
+        DONE;
+    }
+    int start = (int)to_num(&a[2]);
+    if (start == PRI_ANY) {
+        DONE;   // "Cannot use reserved priority 0 for this function."
+    }
+    uint32_t ignore = na > 3 && a[3].t == T_FORM ? a[3].form : 0;
+    const char *name = event_key(a[0].s);
+    int order[256], n = handlers_for(name, order, 256), found = 0, clear = 1, any_at_start = 0;
+    uint32_t result = collect ? fme_arr_new(ARR_MAP, x.mod) : 0;
+    for (int k = 0; k < n; k++)
+        if (handlers[order[k]].priority == start) any_at_start = 1;
+    // towards the start: from the last handler of the start priority back to the first of all; towards the end: from
+    // the first handler of the start priority on (or, when no handler has that priority, nothing)
+    for (int step = 0; step < n && any_at_start; step++) {
+        int k = towards_start ? n - 1 - step : step;
+        const Handler *h = &handlers[order[k]];
+        if (towards_start ? h->priority < start : h->priority > start) continue;
+        if (ignore && form_matches(h->handler, ignore, 0)) continue;
+        if (h->handler != a[1].form) {
+            clear = 0;
+            if (collect) {
+                Val key = {.type = V_NUM, .n = h->priority}, v = {.type = V_ARR, .arr = handler_as_array(h, x.mod)};
+                fme_arr_set(result, &key, &v);
+            } else {
+                break;
+            }
+        } else if (h->priority == start) {
+            found = 1;
+        }
+    }
+    if (collect)
+        *r = found ? result : 0;
+    else
+        *r = found && clear;
+    DONE;
+}
+static int c_iseventhandlerfirst(const FMECall *c, double *r) {
+    return walk_handlers(c, r, 1, 0);
+}
+static int c_iseventhandlerlast(const FMECall *c, double *r) {
+    return walk_handlers(c, r, 0, 0);
+}
+static int c_higherhandlers(const FMECall *c, double *r) {
+    return walk_handlers(c, r, 1, 1);
+}
+static int c_lowerhandlers(const FMECall *c, double *r) {
+    return walk_handlers(c, r, 0, 1);
+}
+// a save loads (fme_nvse_game.c): the handlers SetEventHandlerAlt set are gone, SetEventHandler's stay
+void fme_events_on_load(void) {
+    for (int i = 0; i < nhandlers; i++)
+        if (handlers[i].alt) handlers[i].removed = 1;
+    handlers_changed();
 }
 
 // ---- the game's events ----
@@ -3525,6 +4021,8 @@ static void game_event_run(const GameEvent *e) {
             if (!base || FORM_ID(base) != h->first) continue;
         }
         if (h->second && h->second != e->other) continue;
+        Val vals[2] = {{.type = V_FORM, .form = e->ref}, {.type = V_FORM, .form = e->other}};
+        if (!filters_match(h, 0, vals, 2)) continue;
         EV args[2] = {ev_form(e->ref), ev_form(e->other)};
         run_handler(order[k], name, args, 2, 0);
     }
@@ -3738,6 +4236,14 @@ FMEExecute nvse_expr_lookup(const char *name) {
         {"SetEventHandler", c_seteventhandler},
         {"RemoveEventHandler", c_removeeventhandler},
         {"DispatchEvent", c_dispatchevent},
+        {"SetEventHandlerAlt", c_seteventhandleralt},
+        {"DispatchEventAlt", c_dispatcheventalt},
+        {"DumpEventHandlers", c_dumpeventhandlers},
+        {"GetEventHandlers", c_geteventhandlers},
+        {"IsEventHandlerFirst", c_iseventhandlerfirst},
+        {"IsEventHandlerLast", c_iseventhandlerlast},
+        {"GetHigherPriorityEventHandlers", c_higherhandlers},
+        {"GetLowerPriorityEventHandlers", c_lowerhandlers},
         {"Print", c_print},
         {"Assert", c_assert},
         {"PrintDebug", c_print},

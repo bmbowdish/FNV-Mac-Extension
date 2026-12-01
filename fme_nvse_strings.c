@@ -115,6 +115,12 @@ static int ret_str(const FMECall *c, double *r, const char *s) {
     return 1;
 }
 
+// GetCurrentEventName: the event whose handler is running, "" outside one (the events are in fme_expr.c)
+static int c_currentevent(const FMECall *c, double *r) {
+    const char *fme_current_event(void);
+    return ret_str(c, r, fme_current_event());
+}
+
 // ---- names, keys ----
 const char *fme_form_name(uint32_t f) {   // TESFullName: BSString {char *, length, capacity} at +4
     if (is_ref(f)) f = rds32(f + 0x20);
@@ -446,7 +452,8 @@ static int c_sv_getchar(const FMECall *c, double *r) {
         return 1;                                                                                                      \
     }
 CHARP(c_isletter, isalpha(ch))
-CHARP(c_isdigit, isdigit(ch)) CHARP(c_isprintable, isprint(ch)) CHARP(c_ispunct, ispunct(ch))
+CHARP(c_isdigit, isdigit(ch))
+CHARP(c_isprintable, isprint(ch)) CHARP(c_ispunct, ispunct(ch))
     CHARP(c_isupper, isupper(ch)) static int c_chartoascii(const FMECall *c, double *r) {
     A(1) *r = a[0].s[0] ? (unsigned char)a[0].s[0] : -1;
     return 1;
@@ -988,6 +995,7 @@ FMEExecute nvse_strings_lookup(const char *name) {
         const char *n;
         FMEExecute f;
     } t[] = {
+        {"GetCurrentEventName", c_currentevent},
         {"sv_Construct", c_sv_construct},
         {"sv_Set", c_sv_set},
         {"sv_Compare", c_sv_compare},
