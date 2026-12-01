@@ -151,24 +151,12 @@ static int c_keyup(const FMECall *c, double *r) {
 
 #include <pthread.h>
 pthread_t fme_game_thread;
-int fme_game_thread_set;       // the thread the frame hook runs on
-static int menu_mode(void) {   // the game's own MenuMode command, with no arguments
-    static uint32_t exec, buf;
-    if (!exec) {
-        for (uint16_t op = 0x1000; op < 0x1280 && !exec; op++) {
-            uint32_t e = 0x21000000u + (uint32_t)(op - 0x1000) * 40, nm = rds32(e);
-            if (nm && !strcasecmp((const char *)gp(nm), "MenuMode")) exec = rds32(e + 0x18);
-        }
-        buf = gcalloc(1, 32);
-        if (!exec) exec = 1;
-    }
-    if (exec == 1) return 0;
-    wrs16(buf, 0);
-    wrs32(buf + 8, 0);
-    wrs64(buf + 16, 0);
-    uint32_t args[8] = {0, buf, 0, 0, 0, 0, buf + 16, buf + 8};
-    fx->call(exec, 8, args);
-    return rdsd(buf + 16) != 0;
+int fme_game_thread_set;   // the thread the frame hook runs on
+// menu mode, as the game's MenuMode command with no arguments has it: InterfaceManager's mode byte (+0xc) is 1 in
+// game mode and 2 in menu mode
+static int menu_mode(void) {
+    uint32_t im = rds32(0x011d8a80u);
+    return im && rds8(im + 0xc) == 2;
 }
 // once a frame, from the frame hook
 static void hud_cursor_frame(void);
@@ -1186,6 +1174,46 @@ const char *fme_ui_string(const char *path);   // fme_nvse_ui.c
 static int c_componentloaded(const FMECall *c, double *r) {
     ARGS(1);
     *r = fme_ui_loaded(a[0].s);
+    return 1;
+}
+// ClickMenuButton "tile path" [times]: the menu told its tile was clicked, as a mouse click would (Menu::HandleClick,
+// the menu's 4th virtual: tile id, tile). "Menu#7" gives a tile id alone, with no tile. Only in menu mode; 1 when a
+// menu got the click.
+static int c_clickmenubutton(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t times = HAS(1) ? a[1].u : 1, tile = 0, menu = 0;
+    if (!menu_mode() || !times) return 1;
+    char path[256];
+    snprintf(path, sizeof path, "%s", a[0].s);
+    int32_t id = -1;
+    char *hash = strchr(path, '#');
+    if (hash) {
+        id = atoi(hash + 1);
+        if (id >= 0) {
+            *hash = 0;
+            uint32_t menu_tile = ui_tile(path);
+            menu = menu_tile ? fx->call_this(FNV_TILE_MENU, menu_tile, 0, NULL) : 0;
+        }
+    } else {
+        tile = ui_tile(path);
+        if (!tile) return 1;
+        menu = fx->call_this(FNV_TILE_MENU, tile, 0, NULL);
+        uint32_t g = gstrdup("id"), trait = fx->call(FNV_TILE_TRAIT, 1, &g);
+        gfree(g);
+        uint32_t v = fx->call_this(0x00a00f30u /* Tile::GetValue(trait) */, tile, 1, &trait);
+        if (v) id = (int32_t)rdsf(v + 8);
+    }
+    if (!menu) return 1;
+    // a list entry is only taken when the pointer is over it (the menu keeps the entry under the pointer); tests run
+    // without a mouse say so first, as the pointer would (the menu's 5th virtual)
+    static int hovers = -1;
+    if (hovers < 0) hovers = getenv("FME_CLICK_HOVERS") != NULL;
+    while (times--) {
+        uint32_t args[2] = {(uint32_t)id, tile};
+        if (hovers && tile) fx->call_this(rds32(rds32(menu) + 0x10), menu, 2, args);
+        fx->call_this(rds32(rds32(menu) + 0xc), menu, 2, args);
+    }
+    *r = 1;
     return 1;
 }
 static int c_getuistring(const FMECall *c, double *r) {
@@ -2655,6 +2683,7 @@ static const struct {
     {"GetArmorClass", 0, "3d", c_armorclass},
     {"IsComponentLoaded", 0, "00", c_componentloaded},
     {"GetUIString", 2, "00", c_getuistring},
+    {"ClickMenuButton", 0, "0081", c_clickmenubutton},
     {"LNGetName", 2, "bd", c_lngetname},
     {"GetObjectDimensions", 0, "08", c_dimensions},
     {"GetPickupSound", 1, "3d", c_pickupsound},

@@ -166,8 +166,18 @@ static int c_setuistringex(const FMECall *c, double *r) {
     return 1;
 }
 
-// a tile's own value by trait name (0: it has none)
+// a tile's value by trait name, or one of a tile below it by "child/trait" (0: there is none)
 static uint32_t tile_value(uint32_t tile, const char *trait_name) {
+    const char *slash = strrchr(trait_name, '/'), *bs = strrchr(trait_name, '\\');
+    if (bs > slash) slash = bs;
+    if (slash) {   // "child/.../trait": down the children first
+        char buf[256];
+        snprintf(buf, sizeof buf, "%.*s", (int)(slash - trait_name), trait_name);
+        for (char *save = NULL, *p = strtok_r(buf, "/\\", &save); p && tile; p = strtok_r(NULL, "/\\", &save))
+            tile = child_of(tile, p);
+        if (!tile) return 0;
+        trait_name = slash + 1;
+    }
     uint32_t g = gstrdup(trait_name), trait = fx->call(FNV_TILE_TRAIT, 1, &g);
     gfree(g);
     return trait == 0x80000000u ? 0 : fx->call_this(FNV_TILE_VALUE, tile, 1, &trait);
