@@ -376,6 +376,78 @@ static IniVal *ini_arg(const FMECall *c, const char *path, const FMEArg *file, i
     ini_load(fname);
     return ini_find(fname, sec, colon + 1, make);
 }
+// The Mod Configuration Menu's own two (MCM.dll): GetModINISetting "File/Section/Key" reads a number from
+// Data/Config/File.ini, 0 when the file, section or key isn't there or the path lacks a part. SetModINISetting
+// "File/Section/Key" value writes it as %.4f, replacing that line alone (a comment after the old value goes with it,
+// as on Windows), adding the section or the key when missing; it answers 0.
+static int mod_ini_parts(const char *path, char *file, size_t fn, char *sec, size_t sn, char *key, size_t kn) {
+    const char *a = strchr(path, '/'), *b = a ? strchr(a + 1, '/') : NULL;
+    if (!a || !b || a == path || b == a + 1 || !b[1]) return 0;
+    snprintf(file, fn, "%.*s.ini", (int)(a - path), path);
+    snprintf(sec, sn, "%.*s", (int)(b - a - 1), a + 1);
+    snprintf(key, kn, "%s", b + 1);
+    return 1;
+}
+static int c_getmodini(const FMECall *c, double *r) {
+    ARGS(1);
+    char file[128], sec[64], key[64];
+    if (!mod_ini_parts(a[0].s, file, sizeof file, sec, sizeof sec, key, sizeof key)) return 1;
+    ini_load(file);
+    IniVal *v = ini_find(file, sec, key, 0);
+    if (v) *r = strtod(v->val, NULL);
+    return 1;
+}
+static int c_setmodini(const FMECall *c, double *r) {
+    ARGS(2);
+    char file[128], sec[64], key[64], p[1500], line[700];
+    if (!mod_ini_parts(a[0].s, file, sizeof file, sec, sizeof sec, key, sizeof key)) return 1;
+    ini_load(file);
+    snprintf(ini_find(file, sec, key, 1)->val, 256, "%.4f", (double)a[1].f);
+    ini_path(file, p, sizeof p);
+    // the file's lines, with the one line changed or added
+    char **lines = NULL;
+    int n = 0, cap = 0, in_sec = 0, sec_end = -1, done = 0;
+    FILE *f = fopen(p, "r");
+    while (f && fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        const char *t = line + strspn(line, " \t");
+        if (*t == '[') {
+            const char *e = strchr(t, ']');
+            in_sec = e && (size_t)(e - t - 1) == strlen(sec) && !strncasecmp(t + 1, sec, strlen(sec));
+        } else if (in_sec && !done) {
+            const char *eq = strchr(t, '=');
+            size_t kl = eq ? (size_t)(eq - t) : 0;
+            while (kl && (t[kl - 1] == ' ' || t[kl - 1] == '\t'))
+                kl--;
+            if (eq && kl == strlen(key) && !strncasecmp(t, key, kl)) {
+                snprintf(line, sizeof line, "%s=%.4f", key, (double)a[1].f);
+                done = 1;
+            }
+        }
+        if (n == cap) lines = realloc(lines, sizeof *lines * (size_t)(cap = cap ? cap * 2 : 64));
+        lines[n++] = strdup(line);
+        if (in_sec && *t) sec_end = n;   // after the section's last line that isn't empty
+    }
+    if (f) fclose(f);
+    f = fopen(p, "w");
+    if (!f) {
+        char d[1400];
+        snprintf(d, sizeof d, "%s/Data/Config", rt_game_dir);
+        extern int mkdir(const char *, unsigned short);
+        mkdir(d, 0755);
+        f = fopen(p, "w");
+    }
+    for (int i = 0; f && i <= n; i++) {
+        if (!done && i == sec_end) fprintf(f, "%s=%.4f\r\n", key, (double)a[1].f);
+        if (i < n) fprintf(f, "%s\r\n", lines[i]);
+    }
+    if (f && !done && sec_end < 0) fprintf(f, "[%s]\r\n%s=%.4f\r\n", sec, key, (double)a[1].f);
+    if (f) fclose(f);
+    for (int i = 0; i < n; i++)
+        free(lines[i]);
+    free(lines);
+    return 1;
+}
 static int c_getinifloat(const FMECall *c, double *r) {
     ARGS(2);
     char f[128];
@@ -1513,13 +1585,17 @@ int fme_ui_put_float(const char *path, float f);
 int fme_ui_put_string(const char *path, const char *t);
 static void mcm_path(char *out, size_t n, uint32_t el, uint32_t idx, const char *trait) {
     static const char *list[] = {NULL, "MCM_Options/Option", NULL, "MCM_List/Item", NULL, "MCM_ModList/Mod"};
-    static const char *one[] = {NULL,          "MCM_Options", "MCM_Scale", "MCM_List", "MCM_Trigger",
-                                "MCM_ModList", NULL,          NULL,        NULL,       "MCM_Info"};
+    // which part of MCM's menu an element number names, as MCM.dll's own log gives the paths on Windows (elements 0
+    // to 20 asked for a value that isn't there): the rest are the root
+    static const char *one[18] = {[1] = "MCM_Options", [2] = "MCM_Scale", [3] = "MCM_List",   [4] = "MCM_Trigger",
+                                  [5] = "MCM_ModList", [9] = "MCM_Info",  [15] = "MCM_Input", [17] = "MCM_Images"};
     while (trait && *trait == '/')
         trait++;
-    if (el < 6 && list[el] && idx)
+    if (el == 5 && idx >= 24)   // the mod list's entries are Mod1..Mod23; from 24 on its sub-menu entries, from 1
+        snprintf(out, n, "StartMenu/MCM/MCM_ModList/SubMenu%u/%s", idx - 23, trait ? trait : "");
+    else if (el < 6 && list[el] && idx)
         snprintf(out, n, "StartMenu/MCM/%s%u/%s", list[el], idx, trait ? trait : "");
-    else if (el < 10 && one[el])
+    else if (el < 18 && one[el])
         snprintf(out, n, "StartMenu/MCM/%s/%s", one[el], trait ? trait : "");
     else
         snprintf(out, n, "StartMenu/MCM/%s", trait ? trait : "");
@@ -1597,8 +1673,8 @@ static int c_getmcmlistwidth(const FMECall *c, double *r) {
     double v = 0;
     if (a[0].u == 1)
         mcm_path(p, sizeof p, 5, a[1].u, "text/width");
-    else if (a[0].u == 2)
-        snprintf(p, sizeof p, "StartMenu/MCM/MCM_ModTitle/SubTitle%u/width", a[1].u);
+    else if (a[0].u == 2)   // a sub-menu entry's text (from MCM.dll's log on Windows)
+        snprintf(p, sizeof p, "StartMenu/MCM/MCM_ModList/SubMenu%u/text/width", a[1].u);
     else
         return 1;
     if (a[1].u && fme_ui_get_float(p, &v)) *r = v;
@@ -2757,6 +2833,8 @@ static const struct {
     {"GetAllItems", 3, "81818181a5", c_getallitems},
     {"SortFormsByType", 3, "0101", c_sortformsbytype},
     {"GetTerrainHeight", 0, "0202", c_terrainheight},
+    {"GetModINISetting", 0, "00", c_getmodini},
+    {"SetModINISetting", 0, "0002", c_setmodini},
     {"GetMCMFloat", 0, "010100", c_getmcmfloat},
     {"SetMCMFloat", 0, "01010082", c_setmcmfloat},
     {"SetMCMString", 0,
