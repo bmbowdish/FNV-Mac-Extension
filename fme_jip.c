@@ -689,6 +689,15 @@ static int given_args(const FMEArg *a, int n) {
         g++;
     return g;
 }
+// Console "line" with format arguments: the line run as if typed into the console; 1 when it compiled and ran
+static int c_console(const FMECall *c, double *r) {
+    ARGS(21);
+    int fme_console_run(const char *line);
+    char text[1024];
+    fme_format(text, sizeof text, a[0].s, a + 1, given_args(a, 21) - 1);
+    *r = fme_console_run(text) ? 1 : 0;
+    return 1;
+}
 // AddTileFromTemplate "tile path|template|new name" with format arguments
 static int c_addtile(const FMECall *c, double *r) {
     ARGS(21);
@@ -2697,6 +2706,7 @@ static const struct {
     {"SetOnKeyUpEventHandler", 0, "3d0181", c_keyup},
     {"SetJohnnyOnRenderUpdateEventHandler", 0, "013d8181", c_renderupdate},
     {"AddTileFromTemplate", 0, "008282828282828282828282828282828282828282", c_addtile},
+    {"Console", 0, "008282828282828282828282828282828282828282", c_console},
     {"SetUIFloatGradual", 0, "0082828281", c_uigradual},
     {"ToggleHUDCursor", 0, "81", c_hudcursor},
     {"GetCursorPos", 0, "08", c_getcursorpos},

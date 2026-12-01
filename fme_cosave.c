@@ -293,9 +293,13 @@ static const char *name_arg(CPU *c) {
 }
 void fme_on_save_game(CPU *c) {
     const char *n = name_arg(c);
-    if (n)
+    if (n) {
+        void fme_event_save_name(CPU *, const char *, const char *);
+        char name[260];
+        snprintf(name, sizeof name, "%s", n);
         fme_cosave_save(n);
-    else
+        fme_event_save_name(c, "savegame", name);   // NVSE's event for a save (fme_expr.c)
+    } else
         fme_api()->log("co-save: the save's name was not found; nothing written");
 }
 void fme_cosave_on_load(CPU *c) {

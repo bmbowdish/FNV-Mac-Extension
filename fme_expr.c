@@ -3337,6 +3337,7 @@ static const struct {
     {"onload", NULL, 0x1000},
     {"onmagiceffecthit", NULL, 0x2000},
     {"onsell", NULL, 0x4000},
+    {"onactivate", NULL, 0x01000000},   // no mark of the game's: NVSE's own number for it (fme_on_activate)
     {"onstartcombat", NULL, 0x8000},
     {"onopen", NULL, 0x10000},
     {"onclose", NULL, 0x20000},
@@ -3352,7 +3353,6 @@ static const struct {
 // NVSE's other events. OnActivate and the ones below it have no source in the port yet: a handler can be set and is
 // listed, and never runs.
 static const char *const other_events[] = {
-    "onactivate",
     "ondropitem",
     "exitgame",
     "exittomainmenu",
@@ -4319,6 +4319,27 @@ void fme_mark_event(CPU *c) {
     if (mask == 0x4000) return;   // OnSell comes from the barter menu instead (fme_on_sell)
     game_event_from(c, REF_OF_EXTRA_LIST(list), other, mask);
 }
+// OnActivate: where a reference is activated (hooks.txt): the reference, and who activates it
+void fme_on_activate(CPU *c, uint32_t ref, uint32_t activator) {
+    if (!(game_events_in_use & 0x01000000) || ref < 0x10000) return;
+    game_event_from(c, ref, activator, 0x01000000);
+}
+// The events NVSE raises for its plugin messages: a save being loaded ("preloadgame", then "loadgame", each with the
+// save's file name), a save loaded ("postloadgame", 1), a save written ("savegame", its file name)
+void fme_event_save_name(CPU *c, const char *event, const char *save) {
+    if (!fx) fx = fme_api();
+    CPU saved = *c;
+    char text[280];   // the file's name, with its extension as NVSE gives it
+    size_t l = strlen(save);
+    snprintf(text, sizeof text, "%s%s", save, l > 4 && !strcasecmp(save + l - 4, ".fos") ? "" : ".fos");
+    Val arg = {.type = V_STR, .s = text};
+    dispatch(event, 0, &arg, 1);
+    *c = saved;
+}
+static int post_load_due;
+void fme_event_loaded(void) {
+    post_load_due = 1;
+}
 // OnActorEquip: the game doesn't always mark it, so NVSE also takes it where an actor puts an item on (hooks.txt):
 // the actor, and the item's base form
 void fme_on_actor_equip(CPU *c, uint32_t actor, uint32_t item) {
@@ -4363,6 +4384,12 @@ static void game_event_from(CPU *c, uint32_t ref, uint32_t other, uint32_t mask)
     *c = saved;
 }
 void fme_game_events_frame(void) {
+    if (post_load_due) {   // the first frame after a load
+        post_load_due = 0;
+        if (!fx) fx = fme_api();
+        Val arg = {.type = V_NUM, .n = 1};
+        dispatch("postloadgame", 0, &arg, 1);
+    }
     if (!ngame_event_queue) return;
     GameEvent q[256];
     pthread_mutex_lock(&game_event_lock);

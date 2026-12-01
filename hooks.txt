@@ -89,3 +89,6 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 # An item dropped: just after the game made its reference (the call at 0x57515a has returned it in eax; [ebp-0x20]
 # who drops, [ebp+8] the item's base form): NVSE's OnDrop and OnDropItem (fme_expr.c)
 57515f { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_on_drop(CPU *, uint32_t, uint32_t, uint32_t); fme_on_drop(c, rd32(R_ebp + 0xffffffe0u), rd32(R_ebp + 8), R_eax); c->esp = e_; c->ebp = b_; }
+# TESObjectREFR::Activate, once past its first checks ([ebp-0x12c] the reference, [ebp+8] who activates it): NVSE's
+# OnActivate (fme_expr.c)
+57318e { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_on_activate(CPU *, uint32_t, uint32_t); fme_on_activate(c, rd32(R_ebp + 0xfffffed4u), rd32(R_ebp + 8)); c->esp = e_; c->ebp = b_; }

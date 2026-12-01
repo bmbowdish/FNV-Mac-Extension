@@ -497,6 +497,18 @@ void fme_on_load_game(CPU *c) {
         fme_events_on_load();   // the handlers SetEventHandlerAlt set are gone (fme_expr.c)
     }
     fme_cosave_on_load(c);
+    {   // NVSE's events for a load (fme_expr.c); the save's name is the first argument
+        void fme_event_save_name(CPU *, const char *, const char *);
+        void fme_event_loaded(void);
+        uint32_t p = rds32(c->esp + 4);
+        if (p >= 0x10000) {
+            char name[260];
+            snprintf(name, sizeof name, "%s", (const char *)gp(p));
+            fme_event_save_name(c, "preloadgame", name);
+            fme_event_save_name(c, "loadgame", name);
+        }
+        fme_event_loaded();
+    }
 }   // hooks.txt: BGSSaveLoadGame::LoadGame(name, ...)
 #define NSEEN 4096
 static struct {
