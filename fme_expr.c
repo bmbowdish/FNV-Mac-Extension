@@ -124,6 +124,9 @@ static uint32_t find_var(uint32_t locals, uint32_t id) {
     }
     return 0;
 }
+uint32_t fme_find_var(uint32_t locals, uint32_t id) {   // fme_script.c
+    return find_var(locals, id);
+}
 static uint32_t ref_form(Ctx *x, uint32_t idx) {   // the script's reference list entry -> form
     // the list read directly (script +0x44: nodes of entry, next; an entry: form +8, variable id +0xc, a reference
     // variable's form being the one its variable holds). The game's own Script::GetReferencedObject keeps a one-entry
@@ -4574,6 +4577,8 @@ static void game_event_from(CPU *c, uint32_t ref, uint32_t other, uint32_t mask)
 void fme_game_events_frame(void) {
     if (post_load_due) {   // the first frame after a load
         post_load_due = 0;
+        void fme_compile_sources_after_load(void);
+        fme_compile_sources_after_load();   // scripts shipped as source text, put back by the load (fme_script.c)
         if (!fx) fx = fme_api();
         Val arg = {.type = V_NUM, .n = 1};
         dispatch("postloadgame", 0, &arg, 1);

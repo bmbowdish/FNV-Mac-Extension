@@ -1084,3 +1084,39 @@ void fme_compile_sources(void) {
         free(tr);
     }
 }
+// After a save is loaded. Loading reads every plugin's scripts again, so a script shipped as source text is back to
+// what its plugin holds: nothing compiled, no quest (seen: data length 55 -> 0, its quest -> 0), and its quest no
+// longer runs it. Compiled again here, on the first frame after the load, before any script runs. Its quest gets
+// variables matching the compiled script, with the values the save restored into the ones it had (same ids).
+uint32_t fme_find_var(uint32_t locals, uint32_t id);   // fme_expr.c
+void fme_compile_sources_after_load(void) {
+    if (!nsources) return;
+    fx = fme_api();
+    for (int i = 0; i < nsources; i++) {
+        uint32_t sc = fx->lookup_form(sources[i].id);
+        if (!sc || rds8(sc + 4) != 17 /* SCPT */ || rds32(sc + 0x20)) continue;   // gone, or still compiled
+        char *tr = fme_translate(sources[i].text);
+        int ok = compile(sc, tr);
+        free(tr);
+        int kept = 0;
+        for (int q = 0; ok && q < nqscripts; q++)
+            if (qscripts[q].script == sources[i].id) {
+                uint32_t quest = fx->lookup_form(qscripts[q].quest);
+                if (!quest || rds8(quest + 4) != 71 /* QUST */) continue;
+                uint32_t old = rds32(quest + 0x5c), fresh = fx->call_this(0x005abf60u, sc, 0, NULL);
+                for (uint32_t node = old ? rds32(old + 0xc) : 0; node && fresh; node = rds32(node + 4)) {
+                    uint32_t v = rds32(node), nv = v ? fme_find_var(fresh, rds32(v)) : 0;
+                    if (nv) {
+                        wrs32(nv + 8, rds32(v + 8));
+                        wrs32(nv + 12, rds32(v + 12));
+                        kept++;
+                    }
+                }
+                if (fresh) wrs32(quest + 0x5c, fresh);   // the old list is left as it is (something may still hold it)
+                wrs32(sc + 0x40, quest);
+                wrsf(sc + 0x38, rdsf(quest + 0x40));
+            }
+        fx->log("source script %08X: compiled again after the load: %s (%d saved values kept)", sources[i].id,
+                ok ? "compiled" : "FAILED", kept);
+    }
+}
