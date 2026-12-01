@@ -1025,6 +1025,13 @@ static int c_setcursorpos(const FMECall *c, double *r) {
     memcpy(&sa[0], &fx_, 4);
     memcpy(&sa[1], &fy, 4);
     fx->call_this(FNV_IM_SETCURSOR, im, 2, sa);
+    // the game's own setter leaves the numbers a little off what was asked (1188 read back as 1195.5); JIP writes
+    // them itself, so what GetCursorPos reads back is what was set
+    float rw = real_size(FNV_REAL_WIDTH), rh = real_size(FNV_REAL_HEIGHT);
+    if (rw > 0 && rh > 0) {
+        wrsf(im + 0x38, a[0].f * rw / w);
+        wrsf(im + 0x40, a[1].f * rh / h);
+    }
     *r = 1;
     return 1;
 }
