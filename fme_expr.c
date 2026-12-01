@@ -3246,37 +3246,202 @@ double fme_run_function_script(uint32_t s) {
     return v;
 }
 
-// events: handlers by name. SetEventHandler "name" handler [filters]; DispatchEvent "name" [arguments] [sender]
-// calls every handler of a script-defined event with one string map (eventName, eventSender and the arguments).
+// ---- events (NVSE's event manager, as far as written) ----
+// SetEventHandler "name" script ["first"::form] ["second"::form] ["priority"::n], RemoveEventHandler the same way.
+// An event is either one of the game's own (below: the game marks it on a reference's scripts, and the handlers get
+// the reference and the other form of the event) or one that scripts send each other (DispatchEvent "name" [string
+// map] [sender]: the handlers get one string map with eventName, eventSender and the sender's entries).
+// Handlers run in order of priority, highest first, and in the order they were set within one priority.
+// "first" lets a handler run only for that reference, or for references of that base form; "second" only for that
+// other form. A form list as either filter stands for a handler per entry.
+#include <pthread.h>
+enum { PRI_ANY = 0, PRI_DEFAULT = 1, PRI_MAX = 9999, PRI_MIN = -9999 };
 typedef struct {
-    char name[64];
-    uint32_t handler;
+    char name[64];      // the event, by its first name when it has two
+    uint32_t handler;   // the script's form id
+    int priority;
+    uint32_t first, second;   // form ids, 0: no filter
+    uint32_t seq;             // when it was set
+    uint8_t removed;          // taken out while events were being handled: skipped, dropped afterwards
 } Handler;
-static Handler handlers[512];
-static int nhandlers;
-static int c_seteventhandler(const FMECall *c, double *r) {
-    ARGS(8, 0);
-    if (na >= 2 && a[0].t == T_STR && a[1].t == T_FORM && a[1].form) {
-        int at = -1;
+static Handler handlers[1024];
+static int nhandlers, handling;   // handling: events being handled now (the list is not compacted meanwhile)
+static uint32_t handler_seq;
+static const char *event_stack[32];   // the events being handled, innermost last (GetCurrentEventName)
+static int event_depth;
+
+// The game's own events: the mask the game marks on a script's event list (ScriptEventList), NVSE's names.
+static const struct {
+    const char *name, *alias;
+    uint32_t mask;
+} game_events[] = {
+    {"onadd", NULL, 0x1},
+    {"onactorequip", "onequip", 0x2},
+    {"ondrop", NULL, 0x4},
+    {"onactorunequip", "onunequip", 0x8},
+    {"ondeath", NULL, 0x10},
+    {"onmurder", NULL, 0x20},
+    {"oncombatend", NULL, 0x40},
+    {"onhit", NULL, 0x80},
+    {"onhitwith", NULL, 0x100},
+    {"onpackagestart", NULL, 0x200},
+    {"onpackagedone", NULL, 0x400},
+    {"onpackagechange", NULL, 0x800},
+    {"onload", NULL, 0x1000},
+    {"onmagiceffecthit", NULL, 0x2000},
+    {"onsell", NULL, 0x4000},
+    {"onstartcombat", NULL, 0x8000},
+    {"onopen", NULL, 0x10000},
+    {"onclose", NULL, 0x20000},
+    {"saytodone", NULL, 0x40000},
+    {"ongrab", "on0x0080000", 0x80000},
+    {"onfire", "on0x00400000", 0x400000},
+    {"ontrigger", NULL, 0x10000000},
+    {"ontriggerenter", NULL, 0x20000000},
+    {"ontriggerleave", NULL, 0x40000000},
+    {"onreset", NULL, 0x80000000u},
+};
+#define NGAME_EVENTS (sizeof game_events / sizeof game_events[0])
+static uint32_t game_events_in_use;   // masks with a handler: the game's marks of other events are passed by
+static int game_event_named(const char *name) {
+    for (size_t i = 0; i < NGAME_EVENTS; i++)
+        if (!strcasecmp(game_events[i].name, name) || (game_events[i].alias && !strcasecmp(game_events[i].alias, name)))
+            return (int)i;
+    return -1;
+}
+// an event's name as the list keeps it
+static const char *event_key(const char *name) {
+    int g = game_event_named(name);
+    return g >= 0 ? game_events[g].name : name;
+}
+static void handlers_changed(void) {
+    if (!handling) {
+        int n = 0;
         for (int i = 0; i < nhandlers; i++)
-            if (handlers[i].handler == a[1].form && !strcasecmp(handlers[i].name, a[0].s)) at = i;
-        if (at < 0 && nhandlers < 512) {
-            snprintf(handlers[nhandlers].name, 64, "%s", a[0].s);
-            handlers[nhandlers++].handler = a[1].form;
-        }
-        *r = 1;
+            if (!handlers[i].removed) handlers[n++] = handlers[i];
+        nhandlers = n;
     }
+    game_events_in_use = 0;
+    for (int i = 0; i < nhandlers; i++) {
+        int g = handlers[i].removed ? -1 : game_event_named(handlers[i].name);
+        if (g >= 0) game_events_in_use |= game_events[g].mask;
+    }
+}
+
+enum { FT_FORM_LIST = 85 };
+#define LIST_FIRST_NODE(list) ((list) + 0x18)   // BGSListForm: a list of forms, node {form, next}
+static int is_form_list(uint32_t id) {
+    uint32_t f = id ? fx->lookup_form(id) : 0;
+    return f && FORM_TYPE(f) == FT_FORM_LIST;
+}
+
+// What a SetEventHandler / RemoveEventHandler call describes. 0: the arguments don't make a handler.
+static int handler_args(const EV *a, int na, Handler *h, int priority) {
+    memset(h, 0, sizeof *h);
+    if (na < 2 || a[0].t != T_STR || a[1].t != T_FORM || !a[1].form) return 0;
+    snprintf(h->name, sizeof h->name, "%s", event_key(a[0].s));
+    h->handler = a[1].form;
+    h->priority = priority;
+    for (int i = 2; i < na; i++) {
+        if (a[i].t != T_PAIR || !a[i].a || !a[i].b) continue;
+        const EV *key = a[i].a, *v = a[i].b;
+        if (key->t != T_STR) continue;   // numbered filters belong to SetEventHandlerAlt
+        if (!strcasecmp(key->s, "priority"))
+            h->priority = (int)to_num(v);
+        else if (!strcasecmp(key->s, "ref") || !strcasecmp(key->s, "first"))
+            h->first = v->t == T_FORM ? v->form : 0;
+        else if (!strcasecmp(key->s, "object") || !strcasecmp(key->s, "second"))
+            h->second = v->t == T_FORM ? v->form : 0;
+        // any other name: NVSE reports it and carries on
+    }
+    return 1;
+}
+static int handler_same(const Handler *x, const Handler *y) {
+    return x->handler == y->handler && x->first == y->first && x->second == y->second && !strcasecmp(x->name, y->name);
+}
+static int handler_add(const Handler *h, int level);
+static int handler_remove(const Handler *h, int level);
+// a form list as a filter: the same done for each of its forms
+static int for_each_in_list(const Handler *h, int second, int level, int (*each)(const Handler *, int)) {
+    uint32_t list = fx->lookup_form(second ? h->second : h->first);
+    int n = 0;
+    for (uint32_t node = list ? LIST_FIRST_NODE(list) : 0; node; node = rds32(node + 4)) {
+        uint32_t f = rds32(node);
+        if (!f) continue;
+        Handler one = *h;
+        *(second ? &one.second : &one.first) = FORM_ID(f);
+        n += each(&one, level + 1);
+    }
+    return n > 0;
+}
+static int handler_add(const Handler *h, int level) {
+    if (level < 100 && is_form_list(h->first)) return for_each_in_list(h, 0, level, handler_add);
+    if (level < 100 && is_form_list(h->second)) return for_each_in_list(h, 1, level, handler_add);
+    for (int i = 0; i < nhandlers; i++)
+        if (handlers[i].priority == h->priority && handler_same(&handlers[i], h)) {
+            if (!handlers[i].removed) return 0;   // there already
+            handlers[i].removed = 0;
+            handlers_changed();
+            return 1;
+        }
+    if (nhandlers >= (int)(sizeof handlers / sizeof handlers[0])) return 0;
+    handlers[nhandlers] = *h;
+    handlers[nhandlers++].seq = ++handler_seq;
+    handlers_changed();
+    return 1;
+}
+// every handler the description covers: the script, and the filters it names (a handler with more filters is covered
+// by a description with fewer), at that priority or at any when none is given
+static int handler_remove(const Handler *h, int level) {
+    if (level < 100 && is_form_list(h->first)) return for_each_in_list(h, 0, level, handler_remove);
+    if (level < 100 && is_form_list(h->second)) return for_each_in_list(h, 1, level, handler_remove);
+    int n = 0;
+    for (int i = 0; i < nhandlers; i++) {
+        Handler *x = &handlers[i];
+        if (x->removed || x->handler != h->handler || strcasecmp(x->name, h->name)) continue;
+        if (h->priority != PRI_ANY && x->priority != h->priority) continue;
+        if ((h->first && h->first != x->first) || (h->second && h->second != x->second)) continue;
+        x->removed = 1;
+        n++;
+    }
+    if (n) handlers_changed();
+    return n > 0;
+}
+
+// the handlers of an event in the order they run
+static int handlers_for(const char *name, int *out, int max) {
+    int n = 0;
+    for (int i = 0; i < nhandlers && n < max; i++)
+        if (!handlers[i].removed && !strcasecmp(handlers[i].name, name)) out[n++] = i;
+    for (int i = 1; i < n; i++)
+        for (int j = i; j > 0; j--) {
+            const Handler *x = &handlers[out[j - 1]], *y = &handlers[out[j]];
+            if (x->priority > y->priority || (x->priority == y->priority && x->seq < y->seq)) break;
+            int t = out[j];
+            out[j] = out[j - 1];
+            out[j - 1] = t;
+        }
+    return n;
+}
+static void run_handler(int i, const char *event, EV *args, int nargs, uint32_t this_obj) {
+    if (event_depth < 32) event_stack[event_depth] = event;
+    event_depth++;
+    EV res = call_script(handlers[i].handler, args, nargs, this_obj, 0);
+    ev_free(&res);
+    event_depth--;
+}
+
+static int c_seteventhandler(const FMECall *c, double *r) {
+    ARGS(19, 0);
+    Handler h;
+    if (handler_args(a, na, &h, PRI_DEFAULT) && h.priority != PRI_ANY && h.priority <= PRI_MAX && h.priority >= PRI_MIN)
+        *r = handler_add(&h, 0);
     DONE;
 }
 static int c_removeeventhandler(const FMECall *c, double *r) {
-    ARGS(8, 0);
-    if (na >= 2 && a[0].t == T_STR && a[1].t == T_FORM)
-        for (int i = 0; i < nhandlers; i++)
-            if (handlers[i].handler == a[1].form && !strcasecmp(handlers[i].name, a[0].s)) {
-                handlers[i] = handlers[--nhandlers];
-                *r = 1;
-                i--;
-            }
+    ARGS(19, 0);
+    Handler h;
+    if (handler_args(a, na, &h, PRI_ANY) && h.priority <= PRI_MAX && h.priority >= PRI_MIN) *r = handler_remove(&h, 0);
     DONE;
 }
 static int c_dispatchevent(const FMECall *c, double *r) {
@@ -3284,24 +3449,137 @@ static int c_dispatchevent(const FMECall *c, double *r) {
     if (!na || a[0].t != T_STR) {
         DONE;
     }
-    for (int i = 0; i < nhandlers; i++)
-        if (!strcasecmp(handlers[i].name, a[0].s)) {
-            uint32_t m = fme_arr_new(ARR_STRINGMAP, x.mod);
-            Arr *src = na > 1 ? arr_of(&a[1]) : NULL;
-            for (uint32_t k = 0; src && k < src->n; k++)
-                if (src->el[k].key.type == V_STR) fme_arr_set(m, &src->el[k].key, &src->el[k].v);
-            Val key = {.type = V_STR, .s = (char *)"eventName"}, val = {.type = V_STR, .s = a[0].s};
+    int order[256], n = handlers_for(event_key(a[0].s), order, 256);
+    handling++;
+    for (int k = 0; k < n; k++) {
+        if (handlers[order[k]].removed) continue;
+        uint32_t m = fme_arr_new(ARR_STRINGMAP, x.mod);
+        Arr *src = na > 1 ? arr_of(&a[1]) : NULL;
+        for (uint32_t e = 0; src && e < src->n; e++)
+            if (src->el[e].key.type == V_STR) fme_arr_set(m, &src->el[e].key, &src->el[e].v);
+        Val key = {.type = V_STR, .s = (char *)"eventName"}, val = {.type = V_STR, .s = a[0].s};
+        fme_arr_set(m, &key, &val);
+        if (na > 2 && a[2].t == T_STR) {
+            key.s = (char *)"eventSender";
+            val.s = a[2].s;
             fme_arr_set(m, &key, &val);
-            if (na > 2 && a[2].t == T_STR) {
-                key.s = (char *)"eventSender";
-                val.s = a[2].s;
-                fme_arr_set(m, &key, &val);
-            }
-            EV arg = ev_arr(m), res = call_script(handlers[i].handler, &arg, 1, c->this_obj, 0);
-            ev_free(&res);
         }
+        EV arg = ev_arr(m);
+        run_handler(order[k], handlers[order[k]].name, &arg, 1, c->this_obj);
+    }
+    handling--;
+    handlers_changed();
     *r = 1;   // dispatched, whether or not anything listens (as on Windows)
     DONE;
+}
+
+// ---- the game's events ----
+// The game marks an event on the scripts of a reference in one function, ScriptEventList's MarkEvent (0x5ac750:
+// the other form of the event, the reference's extra data list, the event's mask): hooks.txt calls fme_mark_event
+// there. As in NVSE: the list has to belong to a reference (the vtable says so); a mark equal to the one before it
+// (same reference, form and event) is the game marking twice and is dropped, and a hit is dropped while it repeats the
+// last hit's pair (the game marks hits several times for enchanted weapons and spells).
+#define REF_OF_EXTRA_LIST(list) ((list) - 0x44)   // TESObjectREFR::extraDataList
+#define REF_BASE_FORM(ref) rds32((ref) + 0x20)
+enum { XD_LEVELED_CREATURE = 0x2e };    // ExtraLeveledCreature: the real base form at +0xc
+#define FNV_EXTRA_BY_TYPE 0x00410220u   // BaseExtraList::GetExtraData(type) (thiscall)
+static int is_reference_object(uint32_t p) {
+    static const uint32_t vtables[] = {
+        0x0108aa3c, 0x01086a6c, 0x010870ac, 0x0102f55c, 0x0108a49c, 0x01084254, 0x0108ee04,
+        0x010900dc, 0x0108c3c4, 0x0108ea64, 0x0108f2f4, 0x0108f674, 0x0108fa44, 0x01085954,
+        0x0107b394, 0x0107a554, 0x0107a8f4, 0x0107ad84, 0x0107b8c4,
+    };   // the player, characters, creatures, plain references, projectiles and explosions of every kind
+    if (p < 0x10000) return 0;
+    uint32_t vt = rds32(p);
+    for (size_t i = 0; i < sizeof vtables / sizeof vtables[0]; i++)
+        if (vt == vtables[i]) return 1;
+    return 0;
+}
+// a reference's base form; for a creature or character made from a leveled list, the one the list gave
+static uint32_t permanent_base(uint32_t ref) {
+    uint32_t base = REF_BASE_FORM(ref);
+    if (base && (FORM_ID(base) >> 24) == 0xff) {
+        uint32_t type = XD_LEVELED_CREATURE, x = fx->call_this(FNV_EXTRA_BY_TYPE, ref + 0x44, 1, &type);
+        if (x && rds32(x + 0xc)) return rds32(x + 0xc);
+    }
+    return base;
+}
+typedef struct {
+    int event;
+    uint32_t ref, other;   // form ids
+} GameEvent;
+static GameEvent game_event_queue[256];
+static int ngame_event_queue;
+static pthread_mutex_t game_event_lock = PTHREAD_MUTEX_INITIALIZER;
+static void game_event_run(const GameEvent *e) {
+    uint32_t ref = fx->lookup_form(e->ref);
+    if (!ref) return;
+    const char *name = game_events[e->event].name;
+    int order[256], n = handlers_for(name, order, 256);
+    handling++;
+    for (int k = 0; k < n; k++) {
+        const Handler *h = &handlers[order[k]];
+        if (h->removed) continue;
+        if (h->first && h->first != e->ref) {
+            uint32_t base = permanent_base(ref);
+            if (!base || FORM_ID(base) != h->first) continue;
+        }
+        if (h->second && h->second != e->other) continue;
+        EV args[2] = {ev_form(e->ref), ev_form(e->other)};
+        run_handler(order[k], name, args, 2, 0);
+    }
+    handling--;
+    handlers_changed();
+}
+void fme_mark_event(CPU *c) {
+    uint32_t other = rds32(c->esp + 4), list = rds32(c->esp + 8), mask = rds32(c->esp + 12);
+    if (!list || !(game_events_in_use & mask)) return;
+    uint32_t ref = REF_OF_EXTRA_LIST(list);
+    if (!is_reference_object(ref)) return;
+    static uint32_t last_ref, last_other, last_mask, hit_victim, hit_attacker, hitwith_actor, hitwith_weapon;
+    if (ref == last_ref && other == last_other && mask == last_mask) return;
+    last_ref = ref;
+    last_other = other;
+    last_mask = mask;
+    int event = -1;
+    for (size_t i = 0; i < NGAME_EVENTS; i++)
+        if (game_events[i].mask == mask) event = (int)i;
+    if (event < 0) return;
+    if (mask == 0x100) {
+        if (ref == hitwith_actor && other == hitwith_weapon) return;
+        hitwith_actor = ref;
+        hitwith_weapon = other;
+    } else if (mask == 0x80) {
+        if (ref == hit_victim && other == hit_attacker) return;
+        hit_victim = ref;
+        hit_attacker = other;
+    }
+    GameEvent e = {event, FORM_ID(ref), other >= 0x10000 ? FORM_ID(other) : 0};
+    extern pthread_t fme_game_thread;
+    extern int fme_game_thread_set;
+    // handlers run at once, inside the game's work on the event, when this is the game's main thread; a mark from
+    // another thread waits for the next frame
+    if (!fme_game_thread_set || !pthread_equal(pthread_self(), fme_game_thread)) {
+        pthread_mutex_lock(&game_event_lock);
+        if (ngame_event_queue < 256) game_event_queue[ngame_event_queue++] = e;
+        pthread_mutex_unlock(&game_event_lock);
+        return;
+    }
+    if (!fx) fx = fme_api();
+    CPU saved = *c;   // the game function goes on from where the hook found it
+    game_event_run(&e);
+    *c = saved;
+}
+void fme_game_events_frame(void) {
+    if (!ngame_event_queue) return;
+    GameEvent q[256];
+    pthread_mutex_lock(&game_event_lock);
+    int n = ngame_event_queue;
+    memcpy(q, game_event_queue, sizeof q[0] * (size_t)n);
+    ngame_event_queue = 0;
+    pthread_mutex_unlock(&game_event_lock);
+    for (int i = 0; i < n; i++)
+        game_event_run(&q[i]);
 }
 uint32_t fme_host_exec(FMEExecute fn, const char *name);   // fme.c
 // GetSecondsPassed inside a called script: the game works it out from the timers of the script being run by its own

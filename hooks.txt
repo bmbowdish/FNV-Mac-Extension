@@ -76,3 +76,6 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 # Reloading (0x8000): PlayerCharacter's Reload (0x95d3f0, entry; weapon, animation type, ...) refuses a reload with an
 # animation (types 1 and 2), except while VATS plays an attack back (VATS camera mode 4).
 95d3f0 { extern uint32_t fme_pc_off; if ((fme_pc_off & 0x8000) && rd32(0x11f2258u) != 4 && (rd32(R_esp + 8) == 1 || rd32(R_esp + 8) == 2)) { R_eax &= ~0xFFu; R_esp += 20; return; } }
+# ScriptEventList's MarkEvent (0x5ac750, entry; cdecl: the other form, the reference's extra data list, the event's
+# mask): the game's own events for SetEventHandler (fme_expr.c)
+5ac750 void fme_mark_event(CPU *); fme_mark_event(c);

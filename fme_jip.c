@@ -186,6 +186,10 @@ void fme_events_frame(void) {
         void fme_kept_locals_frame(void);
         fme_kept_locals_frame();
     }
+    {
+        void fme_game_events_frame(void);
+        fme_game_events_frame();
+    }
     {   // the frame's length in game time, for GetSecondsPassed in called scripts
         extern double fme_frame_seconds;
         static double last;
