@@ -1,0 +1,52 @@
+# FNV-Mac-Extension's hooks into the translated game: "address C code", run before the instruction at that address.
+# The host port adds these to its own hook list. It must also call fme_frame(c) once per frame, from its hook on
+# Main::OnIdle_PollControls (0x86f390).
+# BGSSaveLoadGame::LoadGame (0x847df0, entry): FME's GetGameLoaded
+847df0 void fme_on_load_game(CPU *); fme_on_load_game(c);
+# BGSSaveLoadGame::SaveGame (0x847850, entry): FME's co-save is written with every save
+847850 void fme_on_save_game(CPU *); fme_on_save_game(c);
+# Script::Load (0x5ab9f0, entry): FME notes every script, to compile the ones shipped as source (fme_script.c)
+5ab9f0 void fme_on_script_load(CPU *); fme_on_script_load(c);
+# MenuConsole::PrintLine (0x71d0a0, entry): console output to the log while testing (FME_ECHO_LOG)
+71d0a0 void fme_console_line(CPU *); fme_console_line(c);
+# DebugLog (0x703c00, entry): script functions' console-mode output, which skips PrintLine while the console is closed
+703c00 void fme_debug_log(CPU *); fme_debug_log(c);
+# testing (FME_ECHO_LOG): the game's warnings, script run errors and the script runner's entry, to the log
+5b5e40 void fme_game_warning(CPU *); fme_game_warning(c);
+5e2410 void fme_script_error(CPU *); fme_script_error(c);
+5e0d20 void fme_script_run(CPU *); fme_script_run(c);
+# ScriptRunner::Run (0x5e102c: the next line's offset is computed): FME's loops jump here (fme_expr.c)
+5e102c { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_script_step(CPU *); fme_script_step(c); c->esp = e_; c->ebp = b_; }
+# Hooks inside a function (not at its entry): the translated code keeps registers in locals (R_esp, R_ebp), so those
+# are put in the CPU state around the call.
+# Script::ParseParameters, the string case (0x5add6e) and its end (0x5addf4): string arguments written as NVSE
+# expressions (fme_expr.c)
+5add6e { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_string_arg(CPU *); fme_string_arg(c); c->esp = e_; c->ebp = b_; }
+5addf4 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_string_arg_done(CPU *); fme_string_arg_done(c); c->esp = e_; c->ebp = b_; }
+a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
+5accb0 { int fme_parse_params(CPU *); if (fme_parse_params(c)) { R_eax = c->eax; R_esp += 4; return; } }
+89a7f2 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_ev_hit(CPU *); fme_ev_hit(c); c->esp = e_; c->ebp = b_; }
+898650 void fme_ev_health(CPU *); fme_ev_health(c);
+8a89a0 void fme_ev_fire(CPU *); fme_ev_fire(c);
+89a760 void fme_ev_hit_entry(CPU *); fme_ev_hit_entry(c);
+8a52c0 void fme_ev_hitdata(CPU *); fme_ev_hitdata(c);
+# TESForm::GetFormByEditorID (0x483a00, entry): editor IDs from the loaded plugins while a source script compiles
+483a00 { int fme_edid_hook(CPU *); if (fme_edid_hook(c)) { R_eax = c->eax; R_esp += 4; return; } }
+# PlayerCharacter::UpdateHardcoreMode (0x969c30, entry): skipped while ToggleHardcoreTracking has the build-up suspended
+969c30 { int fme_hardcore_hook(CPU *); if (fme_hardcore_hook(c)) { R_esp += 4; return; } }
+# ScriptCompiler::ScriptError (0x5aea90, entry): the first error of a compile kept, for "didn't compile: why"
+5aea90 void fme_compile_error(CPU *); fme_compile_error(c);
+# Actor's health damage about to return (0x8987e9): the health damage handlers, after the damage (ebp-based arguments)
+8987e9 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_ev_health_done(CPU *); fme_ev_health_done(c); c->esp = e_; c->ebp = b_; }
+# ScriptLocals' deleting destructor (0x41af70, entry): when TESQuest::Reset calls it, the delete waits a frame, since the
+# quest's own script may be the one running (fme_expr.c, fme_keep_locals)
+41af70 { int fme_keep_locals(CPU *); if (fme_keep_locals(c)) { R_eax = c->eax; R_esp += 8; return; } }
+# TESSound fill of a sound handle (0x82d400, at the first instruction past its null check): FME notes which Sound form
+# each playing sound came from, for JIP's IsSoundPlaying / SetSoundTraitNumeric (fme_jip.c)
+82d416 void fme_sound_props(uint32_t, uint32_t); fme_sound_props(rd32(rd32(R_ebp + 8)), rd32(R_ebp + 0xc));
+# PlayerCharacter camera update, the jump that skips the mouse-wheel zoom block: JIP's ToggleVanityWheel (fme_jip.c)
+945a28 { extern int fme_vanity_off; if (fme_vanity_off) goto L_945c62; }
+# Interface::ShowMessage (0x7052f0, entry, cdecl): kept quiet while NVSE's AddSpellNS runs the game's AddSpell (fme_nvse_game.c)
+7052f0 { extern int fme_mute_ui; if (fme_mute_ui) { R_eax = 0; R_esp += 4; return; } }
+# PlayerCharacter::Set3D (0x94eb40), the jump that refuses to drop the player's own model: NVSE's Update3D (fme_nvse_game.c)
+94eb7a { extern int fme_player_unload3d; if (fme_player_unload3d) goto L_94eb8e; }

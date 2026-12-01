@@ -1,0 +1,4 @@
+plugin_names.inc
+__pycache__/
+*.o
+*.dylib
