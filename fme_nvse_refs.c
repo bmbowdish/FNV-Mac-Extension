@@ -1171,6 +1171,287 @@ static int c_getsolditeminvref(const FMECall *c, double *r) {
         memcpy(r, &id, 4);
     return 1;
 }
+// ---- JIP LN's item commands: EquipItemAlt, UnequipItemAlt, DropAlt, DropMeAlt, RemoveMeIRAlt, RemoveItemTarget,
+// MoveToContainer, CastImmediate. Behaviour follows JIP's source as read (stacks are taken in the order the inventory
+// record lists them, equipped and quest items included, nothing deferred); the code is this port's own. fme_jip.c
+// registers them.
+// TESObjectREFR::RemoveItem (virtual 0x5f): item, extra list, count, keep owner, drop, destination, 0, 0, 1, 0
+#define FNV_REFR_REMOVE_ITEM 0x17c
+#define FNV_XLIST_REMOVE_TYPE 0x00410140u   // BaseExtraList::RemoveByType(type) (thiscall)
+#define FNV_MARK_PICKED_UP 0x00572230u      // TESObjectREFR::MarkAsPickedUp (thiscall)
+#define FNV_ADD_REF_ITEM 0x00574b30u        // TESObjectREFR::AddReferenceItem(ref, 1, 0, 0) (thiscall, container)
+#define FNV_PLAYER_PICK_UP 0x00953ff0u      // PlayerCharacter::PickUpObject(ref, 1, 0) (thiscall)
+#define FNV_CAST_MAGIC_ITEM 0x00815740u     // MagicCaster::CastMagicItem(item, bool, target, float, bool) (thiscall)
+#define FNV_PLAYER_REF 0x011dea3cu
+enum { XD_OWNERSHIP = 0x21, FT_BOOK = 25, FT_ALCH = 47, FT_SPEL = 20, MAX_STACKS = 256 };
+static int jip_carried(uint32_t f) {   // an object that can be in an inventory
+    if (!f) return 0;
+    switch (FORM_TYPE(f)) {
+    case 0x18:
+    case 0x19:
+    case 0x1a:
+    case 0x1d:
+    case 0x1f:
+    case 0x28:
+    case 0x29:
+    case 0x2e:
+    case 0x2f:
+    case 0x31:
+    case 0x60:
+    case 0x67:
+    case 0x6c:
+    case 0x73:
+    case 0x74: return 1;
+    case 0x1e: return (rds32(f + 0xa8) & 2) != 0;   // a light that can be carried
+    default: return 0;
+    }
+}
+static int jip_is_actor(uint32_t f) {
+    return f && (FORM_TYPE(f) == 0x3b || FORM_TYPE(f) == 0x3c);
+}
+static uint32_t base_container(uint32_t ref) {
+    uint32_t b = is_ref(ref) ? rds32(ref + 0x20) : 0;
+    return b ? fme_component(b, "TESContainer") : 0;
+}
+// how many of an item the reference holds: its base container's count and the inventory record's change to it
+static int item_total(uint32_t owner, uint32_t item) {
+    int n = 0;
+    uint32_t ct = base_container(owner);
+    for (uint32_t m = ct ? ct + 4 : 0; m; m = rds32(m + 4)) {
+        uint32_t fc = rds32(m);
+        if (fc && rds32(fc + 4) == item) n += (int32_t)rds32(fc);
+    }
+    uint32_t e = inv_entry(owner, item, 0);
+    if (e) n += (int32_t)rds32(e + 4);
+    return n;
+}
+static void remove_item(uint32_t owner, uint32_t item, uint32_t list, int count, int keep_owner, int drop,
+                        uint32_t dest) {
+    uint32_t a[10] = {item, list, (uint32_t)count, (uint32_t)keep_owner, (uint32_t)drop, dest, 0, 0, 1, 0};
+    fx->call_this(rds32(rds32(owner) + FNV_REFR_REMOVE_ITEM), owner, 10, a);
+}
+// one at a time for armour and for weapons that are not thrown or placed (their stacks keep a health each)
+static int jip_stacked(uint32_t item) {
+    return FORM_TYPE(item) != FT_ARMO && (FORM_TYPE(item) != FT_WEAP || rds8(item + 0xf4) > 9);
+}
+// The item's stacks leave the owner, up to max (0: all): each extra-data list in order with its own count, then what
+// is left without extra data. dest is the container they go to (0: none); drop puts them in the world.
+// per_unit: what jip_stacked says is not stacked leaves one at a time (DropAlt).
+static void remove_stacks(uint32_t owner, uint32_t item, int max, int keep_owner, int drop, uint32_t dest,
+                          int per_unit) {
+    int total = item_total(owner, item);
+    if (total < 1) return;
+    if (max > 0 && max < total) total = max;
+    int one_call = !per_unit || jip_stacked(item);
+    uint32_t e = inv_entry(owner, item, 0), lists[MAX_STACKS];
+    int counts[MAX_STACKS], nl = 0;
+    for (uint32_t m = e ? rds32(e) : 0; m && nl < MAX_STACKS; m = rds32(m + 4)) {   // before any of them leaves
+        uint32_t list = rds32(m);
+        if (!list) continue;
+        uint32_t xc = xget(list, XD_COUNT_);
+        int k = xc ? (int16_t)rds16(xc + 0xc) : 1;
+        lists[nl] = list;
+        counts[nl++] = k < 1 ? 1 : k;
+    }
+    for (int i = 0; i < nl && total > 0; i++) {
+        int k = counts[i] < total ? counts[i] : total;
+        if (one_call)
+            remove_item(owner, item, lists[i], k, keep_owner, drop, dest);
+        else
+            for (int j = 0; j < k; j++)
+                remove_item(owner, item, lists[i], 1, keep_owner, drop, dest);
+        total -= k;
+    }
+    while (total > 0) {
+        int k = total > 0x7fff ? 0x7fff : total;
+        remove_item(owner, item, 0, k, keep_owner, drop, dest);
+        total -= k;
+    }
+}
+// each item of a form list (and of lists in it), or the one form
+static void each_item(uint32_t form, void (*f)(uint32_t item, void *x), void *x, int depth) {
+    if (!form || depth > 8) return;
+    if (FORM_TYPE(form) != FT_FLST_) {
+        if (jip_carried(form)) f(form, x);
+        return;
+    }
+    for (uint32_t n = form + 0x18; n; n = rds32(n + 4))
+        each_item(rds32(n), f, x, depth + 1);
+}
+typedef struct {
+    uint32_t owner, dest;
+    int max, keep_owner, drop, per_unit;
+} RemoveJob;
+static void remove_job(uint32_t item, void *x) {
+    RemoveJob *j = x;
+    remove_stacks(j->owner, item, j->max, j->keep_owner, j->drop, j->dest, j->per_unit);
+}
+// "<item name> <message>." in the corner, the game's own words for it: sEquipItemOnPlayer / sUnequipItemOnPlayer
+void fme_corner_message_ex(const char *text, const char *icon, const char *sound, float secs);
+const char *fme_form_name(uint32_t f);
+static void item_message(uint32_t item, uint32_t text_global) {
+    const char *name = fme_form_name(item);
+    uint32_t p = rds32(text_global);   // a GameSetting's text (its name follows at +4)
+    if (!name || !*name || !p) return;
+    char msg[512];
+    snprintf(msg, sizeof msg, "%s %s.", name, (const char *)fx->g2h(p));
+    if (getenv("FME_ECHO_LOG")) fx->log("item message: %s", msg);
+    fme_corner_message_ex(msg, "", "", 2.0f);
+}
+
+// EquipItemAlt item [noUnequip] [noMessage, default 1]: the first stack of the item; the whole stack for ammunition and
+// for thrown and placed weapons, else one
+int fme_jip_equipitemalt(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[3] = {{0}};
+    fme_args_any_form = 1;
+    if (!fx->extract_args(c, a, 3) || !jip_is_actor(c->this_obj) || !a[0].u) return 1;
+    uint32_t actor = c->this_obj, item = a[0].u;
+    uint8_t t = FORM_TYPE(item);
+    if (t != FT_ARMO && t != FT_BOOK && t != FT_ALCH && t != FT_AMMO_ && t != FT_WEAP) return 1;
+    uint32_t e = inv_entry(actor, item, 0);
+    if (!e) return 1;
+    uint32_t n = 1;
+    if (t == FT_AMMO_ || (t == FT_WEAP && rds8(item + 0xf4) > 9)) n = (uint32_t)item_total(actor, item);
+    if ((int32_t)n < 1) return 1;
+    int no_unequip = a[1].type != FME_PARAM_ABSENT && a[1].u, no_message = a[2].type == FME_PARAM_ABSENT || a[2].u;
+    uint32_t q[6] = {item, n, rds32(e) ? glist_nth(rds32(e), 0) : 0, 1, (uint32_t)no_unequip, 1};
+    fx->call_this(FNV_ACTOR_EQUIP, actor, 6, q);
+    if (!no_message) item_message(item, 0x011d2a10u);
+    return 1;
+}
+// UnequipItemAlt item [noEquip] [noMessage, default 1]: weapons and armour, the stack that is worn
+int fme_jip_unequipitemalt(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[3] = {{0}};
+    fme_args_any_form = 1;
+    if (!fx->extract_args(c, a, 3) || !jip_is_actor(c->this_obj) || !a[0].u) return 1;
+    uint32_t actor = c->this_obj, item = a[0].u;
+    if (FORM_TYPE(item) != FT_WEAP && FORM_TYPE(item) != FT_ARMO) return 1;
+    uint32_t e = inv_entry(actor, item, 0), worn = 0;
+    for (uint32_t m = e ? rds32(e) : 0; m && !worn; m = rds32(m + 4)) {
+        uint32_t list = rds32(m);
+        if (list && (xget(list, XD_WORN) || xget(list, XD_WORNLEFT))) worn = list;
+    }
+    if (!worn) return 1;
+    int no_equip = a[1].type != FME_PARAM_ABSENT && a[1].u, no_message = a[2].type == FME_PARAM_ABSENT || a[2].u;
+    uint32_t q[6] = {item, 1, worn, 1, (uint32_t)no_equip, 1};
+    fx->call_this(FNV_ACTOR_UNEQUIP, actor, 6, q);
+    if (!no_message) item_message(item, 0x011d4250u);
+    return 1;
+}
+// DropAlt item-or-list [count, 0: all] [clearOwner]: into the world at the caller's feet
+int fme_jip_dropalt(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[3] = {{0}};
+    uint32_t owner = c->this_obj;
+    if (!fx->extract_args(c, a, 3) || !base_container(owner) || !inv(owner)) return 1;
+    RemoveJob j = {owner, 0, a[1].type != FME_PARAM_ABSENT ? (int32_t)a[1].u : 0,
+                   !(a[2].type != FME_PARAM_ABSENT && a[2].u), 1, 1};
+    each_item(a[0].u, remove_job, &j, 0);
+    return 1;
+}
+// RemoveItemTarget item-or-list container [count, 0: all] [clearOwner]: into the container, each stack as it is
+int fme_jip_removeitemtarget(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[4] = {{0}};
+    uint32_t owner = c->this_obj;
+    if (!fx->extract_args(c, a, 4) || !base_container(owner) || !is_ref(a[1].u)) return 1;
+    RemoveJob j = {owner, a[1].u, a[2].type != FME_PARAM_ABSENT ? (int32_t)a[2].u : 0,
+                   !(a[3].type != FME_PARAM_ABSENT && a[3].u), 0, 0};
+    each_item(a[0].u, remove_job, &j, 0);
+    return 1;
+}
+// DropMeAlt [count, 0: all] [clearOwner] on an inventory reference: its stack into the world
+int fme_jip_dropmealt(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[2] = {{0}};
+    InvRef *v = c->this_obj ? invref_valid(c->this_obj) : NULL;
+    if (!v || !is_ref(v->owner) || !fx->extract_args(c, a, 2) || v->count < 1) return 1;
+    int n = a[0].type != FME_PARAM_ABSENT ? (int32_t)a[0].u : 0, keep = !(a[1].type != FME_PARAM_ABSENT && a[1].u);
+    if (n < 1 || n > v->count) n = v->count;
+    if (jip_stacked(v->obj))
+        remove_item(v->owner, v->obj, v->xlist, n, keep, 1, 0);
+    else
+        for (int i = 0; i < n; i++)
+            remove_item(v->owner, v->obj, v->xlist, 1, keep, 1, 0);
+    v->owner = 0;   // used up, as JIP marks it removed
+    return 1;
+}
+// RemoveMeIRAlt [count, 0: all] [clearOwner] [container] on an inventory reference: at once, into the container or gone
+int fme_jip_removemeiralt(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[3] = {{0}};
+    InvRef *v = c->this_obj ? invref_valid(c->this_obj) : NULL;
+    if (!v || !is_ref(v->owner) || !fx->extract_args(c, a, 3) || v->count < 1) return 1;
+    int n = a[0].type != FME_PARAM_ABSENT ? (int32_t)a[0].u : 0, keep = !(a[1].type != FME_PARAM_ABSENT && a[1].u);
+    if (n < 1 || n > v->count) n = v->count;
+    remove_item(v->owner, v->obj, v->xlist, n, keep, 0, a[2].type != FME_PARAM_ABSENT ? a[2].u : 0);
+    v->owner = 0;
+    return 1;
+}
+// MoveToContainer container [clearOwner] on an item lying in the world: picked up into the container. JIP then
+// deletes a reference the game made at run time; here the game's own pick-up handling is left to do that.
+int fme_jip_movetocontainer(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[2] = {{0}};
+    uint32_t item = c->this_obj;
+    if (!fx->extract_args(c, a, 2) || !is_ref(item) || invref_of(item) || !jip_carried(rds32(item + 0x20))) return 1;
+    uint32_t dest = a[0].u;
+    if (!is_ref(dest) || !base_container(dest)) return 1;
+    if (a[1].type != FME_PARAM_ABSENT && a[1].u) {
+        uint32_t t = XD_OWNERSHIP;
+        fx->call_this(FNV_XLIST_REMOVE_TYPE, item + 0x44, 1, &t);
+    }
+    if (dest == rds32(FNV_PLAYER_REF)) {
+        uint32_t q[3] = {item, 1, 0};
+        fx->call_this(FNV_PLAYER_PICK_UP, dest, 3, q);
+    } else {
+        fx->call_this(FNV_MARK_PICKED_UP, item, 0, NULL);
+        uint32_t q[4] = {item, 1, 0, 0};
+        fx->call_this(FNV_ADD_REF_ITEM, dest, 4, q);
+    }
+    return 1;
+}
+// CastImmediate magicItem [caster, default the target] on an actor with its 3D loaded: the spell takes effect now,
+// without a casting animation. Abilities (spell type 4) are refused, as in JIP. The game's reader hands a magic item
+// parameter over as the object's MagicItem part, which CastMagicItem takes as it is; the form it belongs to is found
+// from its vtable's RTTI (the complete object locator's offset of that part).
+static uint32_t magic_item_form(uint32_t mi) {
+    uint32_t vt = rds32(mi), col = vt >= 0x00fd0000u && vt < 0x01200000u ? rds32(vt - 4) : 0;
+    if (col < 0x00fd0000u || col > 0x01300000u) return 0;
+    return mi - rds32(col + 4);
+}
+int fme_jip_castimmediate(const FMECall *c, double *r) {
+    fx = fme_api();
+    *r = 0;
+    FMEArg a[2] = {{0}};
+    uint32_t target = c->this_obj;
+    if (!fx->extract_args(c, a, 2) || !jip_is_actor(target) || !a[0].u) return 1;
+    uint32_t rs = rds32(target + 0x64);
+    if (!rs || !rds32(rs + 0x14)) return 1;
+    uint32_t mi = a[0].u, form = magic_item_form(mi);
+    if (form && FORM_TYPE(form) == FT_SPEL && rds32(form + 0x34) == 4) return 1;
+    uint32_t caster = a[1].type != FME_PARAM_ABSENT && a[1].u ? a[1].u : target;
+    if (!jip_is_actor(caster)) return 1;
+    float one = 1.0f;
+    uint32_t fone;
+    memcpy(&fone, &one, 4);
+    uint32_t q[5] = {mi, 0, target + 0x94, fone, 0};
+    if (getenv("FME_ECHO_LOG"))
+        fx->log("CastImmediate: %08X (form %08X) from %08X on %08X", mi, form ? FORM_ID(form) : 0, FORM_ID(caster),
+                FORM_ID(target));
+    fx->call_this(FNV_CAST_MAGIC_ITEM, caster + 0x88, 5, q);
+    return 1;
+}
+
 FMEExecute nvse_refs_lookup(const char *name) {
     fx = fme_api();
     static const struct {
