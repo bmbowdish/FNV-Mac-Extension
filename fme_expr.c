@@ -3356,6 +3356,13 @@ static const struct {
     {"onreset", NULL, 0x80000000u},
 };
 #define NGAME_EVENTS (sizeof game_events / sizeof game_events[0])
+// the mark the game uses for one of its events, by NVSE's name or alias ("OnAdd"...); 0 for OnActivate, which has none
+uint32_t fme_game_event_mask(const char *name) {
+    for (size_t i = 0; name && i < NGAME_EVENTS; i++)
+        if (!strcasecmp(name, game_events[i].name) || (game_events[i].alias && !strcasecmp(name, game_events[i].alias)))
+            return game_events[i].mask == 0x01000000u ? 0 : game_events[i].mask;
+    return 0;
+}
 // NVSE's other events. OnActivate and the ones below it have no source in the port yet: a handler can be set and is
 // listed, and never runs.
 static const char *const other_events[] = {
@@ -4135,6 +4142,10 @@ static void cosave_path(char *out, size_t n, const char *save) {
 }
 void fme_nvse_game_event(CPU *c, int which, uint32_t a, uint32_t b) {
     static const char *const plain[] = {"newgame", "exittomainmenu", "qqq", "exitgame"};
+    if (which == 0) {
+        void fme_nosave_reset(void);
+        fme_nosave_reset();   // ToggleDisableSaves starts over (fme_jip.c)
+    }
     if (which < 4) {
         hook_event_send(c, plain[which], NULL, 0);
         return;

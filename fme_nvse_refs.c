@@ -344,6 +344,10 @@ static InvRef *invref_of(uint32_t ref) {
         if (invrefs[i].live && invrefs[i].ref == ref) return &invrefs[i];
     return NULL;
 }
+uint32_t fme_invref_stack_list(uint32_t ref) {   // an inventory reference's stack: its extra-data list (0: none)
+    InvRef *v = invref_of(ref);
+    return v ? v->xlist : 0;
+}
 int fme_invref_count(uint32_t ref) {
     InvRef *v = invref_of(ref);
     return v ? v->count : -1;

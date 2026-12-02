@@ -130,3 +130,8 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 7d0c3e { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 3, 0, 0); c->esp = e_; c->ebp = b_; }
 850398 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 4, rd32(R_esp), 0); c->esp = e_; c->ebp = b_; }
 85762b { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_nvse_game_event(CPU *, int, uint32_t, uint32_t); fme_nvse_game_event(c, 5, rd32(R_esp), rd32(R_esp + 4)); c->esp = e_; c->ebp = b_; }
+# ToggleDisableSaves (JohnnyGuitar; fme_jip.c): BGSSaveLoadManager::SaveGame's answer from CanSave (0x850447), the
+# pause menu's (0x7cbdcc), and the "Quicksaving..." message (0x8509c7, Interface::ShowMessage's arguments)
+850447 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_save_refused(CPU *); if (fme_save_refused(c)) R_eax &= ~0xffu; c->esp = e_; c->ebp = b_; }
+7cbdcc { int fme_menu_save_refused(void); if (fme_menu_save_refused()) R_eax &= ~0xffu; }
+8509c7 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_quicksave_message(CPU *); fme_quicksave_message(c); c->esp = e_; }
