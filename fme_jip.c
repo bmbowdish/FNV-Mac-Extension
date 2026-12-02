@@ -2811,6 +2811,16 @@ static int c_getdroppedrefs(const FMECall *c, double *r) {
     return 1;
 }
 
+// fme_nvse_refs.c: JIP's item commands
+int fme_jip_equipitemalt(const FMECall *c, double *r);
+int fme_jip_unequipitemalt(const FMECall *c, double *r);
+int fme_jip_dropalt(const FMECall *c, double *r);
+int fme_jip_dropmealt(const FMECall *c, double *r);
+int fme_jip_removemeiralt(const FMECall *c, double *r);
+int fme_jip_removeitemtarget(const FMECall *c, double *r);
+int fme_jip_movetocontainer(const FMECall *c, double *r);
+int fme_jip_castimmediate(const FMECall *c, double *r);
+
 // name, what it returns (0 number, 1 form, 2 string, 3 array), parameter types (hex: the game's type IDs, +0x80
 // optional), code
 static const struct {
@@ -2852,6 +2862,14 @@ static const struct {
     {"SetWeaponOut", 0, "01", c_setweaponout},
     {"GetAshPileSource", 1, "", c_getashpilesource},
     {"GetDroppedRefs", 3, "", c_getdroppedrefs},
+    {"EquipItemAlt", 0, "038181", fme_jip_equipitemalt},
+    {"UnequipItemAlt", 0, "038181", fme_jip_unequipitemalt},
+    {"DropAlt", 0, "328181", fme_jip_dropalt},
+    {"DropMeAlt", 0, "8181", fme_jip_dropmealt},
+    {"RemoveMeIRAlt", 0, "81819a", fme_jip_removemeiralt},
+    {"RemoveItemTarget", 0, "321a8181", fme_jip_removeitemtarget},
+    {"MoveToContainer", 0, "0481", fme_jip_movetocontainer},
+    {"CastImmediate", 0, "0b86", fme_jip_castimmediate},
     {"LNGetName", 2, "bd", c_lngetname},
     {"GetObjectDimensions", 0, "08", c_dimensions},
     {"GetPickupSound", 1, "3d", c_pickupsound},
