@@ -2811,6 +2811,146 @@ static int c_getdroppedrefs(const FMECall *c, double *r) {
     return 1;
 }
 
+// ---- the quick batch for Just Assorted Mods: StopSound, FakeScriptEvent, DisableScriptedActivate (JIP),
+// ToggleDisableSaves, GetActorValueAlt (JohnnyGuitar), ySIGetTagTrait (ySI). Behaviour as their sources read; the
+// code is this port's own.
+#define XD_SCRIPT 0x0d               // ExtraScript: the Script at +0xc, its variables (ScriptEventList) at +0x10
+#define FNV_EVENTLIST_MARK 0x005a8e20u   // ScriptEventList: marks an event (filter form, mask) (thiscall, bool)
+static uint32_t extra_of(uint32_t list, uint32_t type) {
+    return list ? fx->call_this(0x00410220u, list, 1, &type) : 0;   // BaseExtraList::GetExtraData
+}
+// StopSound sound [ref]: every playing instance of the sound (on that reference's 3D only, with one) is told to stop:
+// its state flags (BSGameSound +0xc) get the "stopping" state in place of whatever it was in
+static int snd_stop(uint32_t key, uint32_t gs, void *u) {
+    if (snd_on_ref(key, gs, u)) wrs32(gs + 0x10, (rds32(gs + 0x10) & ~0xf0u) | 0x10u);
+    return 0;
+}
+static int c_stopsound(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t ref = HAS(1) ? a[1].u : 0;
+    if (!a[0].u) return 1;
+    if (ref) {
+        uint32_t rs = rds32(ref + 0x64);
+        if (!rs || !rds32(rs + 0x14)) return 1;
+    }
+    snd_each(a[0].u, snd_stop, &ref);
+    return 1;
+}
+// FakeScriptEvent event [filter form] on a reference: its script is told the event happened, as the game marks it
+// (OnAdd, OnEquip, OnDrop...: the game's own events by NVSE's names). An inventory reference's stack is the one told.
+// 1 when the script took it.
+uint32_t fme_game_event_mask(const char *name);   // fme_expr.c
+uint32_t fme_invref_stack_list(uint32_t ref);      // fme_nvse_refs.c
+static int c_fakescriptevent(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t ref = c->this_obj, mask = fme_game_event_mask(a[0].s);
+    if (!ref || !mask) return 1;
+    uint32_t list = fme_invref_stack_list(ref);
+    uint32_t xs = extra_of(list ? list : ref + 0x44, XD_SCRIPT), events = xs ? rds32(xs + 0x10) : 0;
+    if (!events) return 1;
+    uint32_t q[2] = {HAS(1) ? a[1].u : 0, mask};
+    *r = (fx->call_this(FNV_EVENTLIST_MARK, events, 2, q) & 0xff) != 0;
+    return 1;
+}
+// DisableScriptedActivate disable on a reference: the Activate calls in its script's OnActivate block (event 2) are
+// swapped with one of JIP's empty commands (0x2215) and back, in the compiled script itself (so for every reference
+// with that script, as in JIP). The default activation then doesn't happen while the block still runs.
+static int c_disablescriptedactivate(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ref = c->this_obj, xs = ref ? extra_of(ref + 0x44, XD_SCRIPT) : 0;
+    if (!xs || !rds32(xs + 0x10) || !rds32(xs + 0xc)) return 1;
+    uint32_t sc = rds32(xs + 0xc), data = rds32(sc + 0x30), len = rds32(sc + 0x20);
+    uint16_t from = a[0].u ? 0x100d : 0x2215, to = a[0].u ? 0x2215 : 0x100d;
+    int in = 0;
+    for (uint32_t p = 4; data && p + 4 <= len;) {
+        uint32_t op = rds16(data + p), ln = rds16(data + p + 2);
+        if (op == 0x10) in = p + 6 <= len && rds16(data + p + 4) == 2;
+        else if (op == 0x11) {
+            if (in) break;
+        } else if (op == 0x1c) {   // reference.command: the command follows the reference's index
+            p += 4;
+            if (p + 4 > len) break;
+            op = rds16(data + p);
+            ln = rds16(data + p + 2);
+        }
+        if (in && op == from) {
+            wrs16(data + p, to);
+            *r += 1;
+        }
+        p += 4 + ln;
+    }
+    if (getenv("FME_ECHO_LOG")) fx->log("DisableScriptedActivate %u: %g swapped", a[0].u, *r);
+    *r = 0;
+    return 1;
+}
+// ToggleDisableSaves disable [kinds, default all 31]: while any mod has saving turned off for a kind of save, saves
+// of that kind are refused, as when the game can't save. Kinds: 1 normal (the pause menu's, and a plain save with no
+// other kind), 2 auto, 4 system, 8 forced, 16 quick. Kept per mod: the first kinds a mod gives stand until it turns
+// saving back on; all of them are forgotten on a load or a new game. Returns 1.
+static struct {
+    uint8_t mod;
+    uint32_t kinds;
+} nosave[256];
+static int n_nosave;
+void fme_nosave_reset(void) {
+    n_nosave = 0;
+}
+static int saves_blocked(uint32_t kinds) {
+    for (int i = 0; i < n_nosave; i++)
+        if (kinds ? (nosave[i].kinds & kinds) : (nosave[i].kinds & 1)) return 1;
+    return 0;
+}
+static int c_toggledisablesaves(const FMECall *c, double *r) {
+    ARGS(2);
+    uint8_t mod = mod_of(c);
+    uint32_t kinds = HAS(1) ? a[1].u : 31;
+    int i = 0;
+    while (i < n_nosave && nosave[i].mod != mod) i++;
+    if (a[0].u) {
+        if (i == n_nosave && n_nosave < 256) nosave[n_nosave++] = (typeof(nosave[0])){mod, kinds};
+    } else if (i < n_nosave)
+        nosave[i] = nosave[--n_nosave];
+    *r = 1;
+    return 1;
+}
+// hooks.txt: BGSSaveLoadManager::SaveGame (0x8503b0) right after it asks CanSave: what kind of save this is, from its
+// own locals (system at ebp-9, quick at ebp-0x232, auto at ebp-0x231; forced: the manager's +0x10)
+int fme_save_refused(CPU *c) {
+    if (!n_nosave) return 0;
+    uint32_t bp = c->ebp, mgr = rds32(bp - 0x344);
+    uint32_t kinds = (rds8(bp - 9) ? 4u : 0) | (rds8(bp - 0x232) ? 16u : 0) | (rds8(bp - 0x231) ? 2u : 0) |
+                     (mgr && rds8(mgr + 0x10) ? 8u : 0);
+    return saves_blocked(kinds);
+}
+int fme_menu_save_refused(void) {   // the pause menu's Save (StartMenu, 0x7cbdcc): a normal save
+    return n_nosave && saves_blocked(1);
+}
+// the "Quicksaving..." message (0x8509c7, Interface::ShowMessage's arguments on the stack): a refused quick save
+// says what a refused save says (the setting at 0x11d2364, sCantSaveNow) with that message's icon
+void fme_quicksave_message(CPU *c) {
+    if (!n_nosave || !saves_blocked(16)) return;
+    wrs32(c->esp, rds32(0x011d2364u + 4));
+    wrs32(c->esp + 8, 0x010208a0u);
+}
+// GetActorValueAlt av-number on an actor: the game's GetActorValue, given the actor value by its number
+static int c_getactorvaluealt(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t res = gcalloc(1, 8);
+    if (!res) return 1;
+    uint32_t q[8] = {c->params, c->script_data, c->this_obj, c->containing_obj,
+                     c->script, c->locals,      res,         c->opcode_offset_ptr};
+    fx->call(0x005bd8a0u, 8, q);   // the game's GetActorValue (its own arguments are read the same way)
+    *r = rdsd(res);
+    gfree(res);
+    return 1;
+}
+// ySIGetTagTrait trait [item] (ySI, Sorting and Icons): an item's sorting tag or icon file from ySI's own data. ySI
+// isn't on the Mac and its data isn't read: no item has a tag, so it is "" (mods check IsPluginInstalled "yUI" first)
+static int c_ysigettagtrait(const FMECall *c, double *r) {
+    *r = fme_str_new("", mod_of(c));
+    return 1;
+}
+
 // fme_nvse_refs.c: JIP's item commands
 int fme_jip_equipitemalt(const FMECall *c, double *r);
 int fme_jip_unequipitemalt(const FMECall *c, double *r);
@@ -2870,6 +3010,13 @@ static const struct {
     {"RemoveItemTarget", 0, "321a8181", fme_jip_removeitemtarget},
     {"MoveToContainer", 0, "0481", fme_jip_movetocontainer},
     {"CastImmediate", 0, "0b86", fme_jip_castimmediate},
+    {"StopSound", 0, "0c84", c_stopsound},
+    {"FakeScriptEvent", 0, "00bd", c_fakescriptevent},
+    {"DisableScriptedActivate", 0, "01", c_disablescriptedactivate},
+    {"NONE", 0, "", c_none},   // JIP's empty opcodes, which DisableScriptedActivate relies on
+    {"ToggleDisableSaves", 0, "0181", c_toggledisablesaves},
+    {"GetActorValueAlt", 0, "01", c_getactorvaluealt},
+    {"ySIGetTagTrait", 2, "00bd", c_ysigettagtrait},
     {"LNGetName", 2, "bd", c_lngetname},
     {"GetObjectDimensions", 0, "08", c_dimensions},
     {"GetPickupSound", 1, "3d", c_pickupsound},

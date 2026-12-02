@@ -493,6 +493,10 @@ void fme_on_load_game(CPU *c) {
     load_epoch++;
     fme_pc_reset();   // NVSE's per-mod player controls start over (fme_nvse_controls.c)
     {
+        void fme_nosave_reset(void);
+        fme_nosave_reset();   // ToggleDisableSaves too (fme_jip.c)
+    }
+    {
         void fme_events_on_load(void);
         fme_events_on_load();   // the handlers SetEventHandlerAlt set are gone (fme_expr.c)
     }
