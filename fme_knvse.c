@@ -13,7 +13,8 @@
 // conventions) and the game's own functions it calls. None of its code is copied or translated here. Some of its
 // engine fixes are written here at the game sites kNVSE patches ("engine fixes", at the end): bFixIdleStrafing,
 // bFixBlendAnimMultipliers, bFixLoopingReloads, bFixReloadStartAllowReloadTweak, bFixAimUpDownVariants,
-// bFixWrongAnimName and bFixShortGaitBlend. The others, and its blend smoothing pipeline with the fixes built on it,
+// bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority and
+// bFixEndKeyTimeShorterThanStopTime. The others, and its blend smoothing pipeline with the fixes built on it,
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -2758,6 +2759,7 @@ static void fix_short_gait_blend(uint32_t seq, const char *path) {
         }
     }
 }
+static void fix_end_time(uint32_t seq);
 // the hook: sequence in ecx, the KF's file path is the setup function's first argument
 void fme_knvse_fix_kf_load(CPU *c, uint32_t seq) {
     if (!fx) fx = fme_api();
@@ -2765,4 +2767,182 @@ void fme_knvse_fix_kf_load(CPU *c, uint32_t seq) {
     if (!seq || !path || !rds32(seq + 0x20) || kf_no_fix(seq)) return;
     fix_kf_name(seq, path);
     fix_short_gait_blend(seq, path);
+    fix_end_time(seq);
+}
+
+// bFixModReloadAnims: whether a reload loops (TESObjectWEAP::IsReloadLoop, 0x4938c0) is decided from the weapon's base
+// reload anim only, while with an Increase Clip Capacity mod the game plays the mod's reload anim
+// (TESObjectWEAP::GetReloadAnimGroup, 0x51e2a0). When the two disagree, a looping path asks for a group that isn't there
+// or a looping mod reload plays once. At each place the game asks, the answer is taken from the anim that plays: the
+// weapon's reload anim (+0x103) or, with the clip mod, its mod reload anim (+0x1a1, 0xff for none); reloads W ... Z
+// (19 ... 22) loop. The clip mod is the weapon info's mod effect 2 (ContChangesEntry::HasWeaponMod, 0x4bda70).
+#define FNV_HAS_WEAPON_MOD 0x004bda70u
+static int has_clip_mod(uint32_t wi) {
+    if (wi < 0x10000) return 0;
+    uint32_t a = 2;
+    return (fx->call_this(FNV_HAS_WEAPON_MOD, wi, 1, &a) & 0xff) != 0;
+}
+static int reload_loops(uint32_t weapon, int clip_mod) {
+    unsigned anim = rds8(weapon + 0x103), mod = rds8(weapon + 0x1a1);
+    if (clip_mod && mod != 0xff) anim = mod;
+    return anim >= 19 && anim <= 22;
+}
+// how: 0 the clip mod is given (the caller's argument), 1 it comes from this actor's weapon, 2 from the player's.
+// Returns the answer, or -1 to keep the game's.
+int fme_knvse_fix_reload_loop(CPU *c, uint32_t weapon, int how, uint32_t v) {
+    if (weapon < 0x10000 || FORM_TYPE(weapon) != 0x28 || !FIX_ON("bFixModReloadAnims")) return -1;
+    if (!fx) fx = fme_api();
+    (void)c;
+    int clip = how == 0 ? (int)(v & 0xff) != 0 : has_clip_mod(weapon_info(how == 2 ? player() : v));
+    return reload_loops(weapon, clip);
+}
+// the group of a looping reload's end and next round (0x8bac17 NPCs, 0x8bacf1): the game passes no clip mod; it is
+// set from the weapon info the caller holds
+void fme_knvse_fix_reload_anim_group(CPU *c, uint32_t wi) {
+    if (!FIX_ON("bFixModReloadAnims")) return;
+    if (!fx) fx = fme_api();
+    wrs32(c->esp, has_clip_mod(wi));
+}
+
+// ---- Gamebryo's blend data, as the fixes below read it ----
+// NiControllerSequence: controlled blocks {interpolator +0, controller +4, NiBlendInterpolator* +8, blend index +0xc,
+// priority +0xd} (0x10 each) at +0x14, their count at +0xc; ID tags (0x14 each, the bone's name first) at +0x18.
+// NiBlendInterpolator: array size +0xd, interpolator count +0xe, high priority +0x10, next high priority +0x11, items
+// {interpolator +0, weight +4, normalized weight +8, priority +0xc, ease spinner +0x10, update time +0x14} (0x18 each)
+// at +0x14.
+#define SEQ_NBLOCKS(s) rds32((s) + 0xc)
+#define SEQ_BLOCK(s, i) (rds32((s) + 0x14) + 0x10u * (i))
+#define SEQ_TAG_NAME(s, i) rds32(rds32((s) + 0x18) + 0x14u * (i))
+static uint32_t seq_block_named(uint32_t seq, uint32_t name) {   // NiFixedStrings: one handle per text
+    uint32_t n = SEQ_NBLOCKS(seq);
+    if (!name || n > 1024 || rds32(seq + 0x14) < 0x10000 || rds32(seq + 0x18) < 0x10000) return 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (SEQ_TAG_NAME(seq, i) == name) return SEQ_BLOCK(seq, i);
+    return 0;
+}
+
+// bFixBlendSamePriority: when a weapon animation hands over to another of the same bone priority while an idle plays,
+// Gamebryo blends only the two highest priorities on each bone, so the outgoing and incoming animations share one
+// priority and the idle comes in as the second, and the bones flicker towards the idle. Right after the switch, on
+// each bone where that is so, the incoming animation is lifted one priority above and the outgoing one becomes the
+// second, so the two weapon animations blend with each other.
+static void fix_same_priority(uint32_t src, uint32_t dest, uint32_t idle) {
+    uint32_t n = SEQ_NBLOCKS(dest), nonaccum = 0;
+    if (n > 1024 || rds32(dest + 0x14) < 0x10000 || rds32(dest + 0x18) < 0x10000) return;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t b = SEQ_BLOCK(dest, i), interp = rds32(b), blend = rds32(b + 8), name = SEQ_TAG_NAME(dest, i);
+        int prio = (int8_t)rds8(b + 0xd);
+        if (!interp || blend < 0x10000 || rds8(b + 0xd) == 0xff || rds8(blend + 0xe) <= 2) continue;
+        const char *nm = gp(name);
+        if (!nonaccum && nm && !strcmp(nm, "Bip01 NonAccum")) nonaccum = name;
+        if (name == nonaccum) continue;
+        uint32_t sb = seq_block_named(src, name), ib = seq_block_named(idle, name);
+        if (!sb || !ib) continue;
+        int high = (int8_t)rds8(blend + 0x10), next = (int8_t)rds8(blend + 0x11);
+        if (prio != (int8_t)rds8(sb + 0xd) || (int8_t)rds8(ib + 0xd) != next || prio != high) continue;
+        uint32_t items = rds32(blend + 0x14), count = rds8(blend + 0xd), mine = 0;
+        for (uint32_t k = 0; k < count && !mine; k++)
+            if (rds32(items + 0x18 * k) == interp) mine = items + 0x18 * k;
+        if (!mine) continue;
+        int old = (int8_t)rds8(mine + 0xc), lifted = old + 1;
+        uint32_t src_interp = rds32(sb);
+        wrs8(blend + 0x10, (uint8_t)lifted);
+        wrs8(blend + 0x11, rds8(sb + 0xd));
+        for (uint32_t k = 0; k < count; k++) {
+            uint32_t it = items + 0x18 * k;
+            if ((int8_t)rds8(it + 0xc) == old && rds32(it) != src_interp) wrs8(it + 0xc, (uint8_t)lifted);
+        }
+        static int t;
+        if (t++ < 10) fix_trace("BlendSamePriority", "%s over %s on %s: priority %d -> %d", SEQ_NAME(dest), SEQ_NAME(src), nm ? nm : "?", old, lifted);
+    }
+}
+// the four TransitionToSequence calls (hooks.txt): what was playing in the section before, and what plays after. Other
+// paths jump to the instructions after these calls too, so a record is taken back only by the return from its own call
+// (same call site, the stack as the call left it: its three arguments popped).
+typedef struct {
+    uint32_t ad, current, dest, esp, site;
+} Start;
+static __thread Start starts[8];
+static __thread int nstarts;
+void fme_knvse_start_before(CPU *c, uint32_t ad, uint32_t site) {
+    int t = (int)rds32(c->esp + 8);   // the section, or -1: the destination group's own
+    uint32_t dest = rds32(c->esp);
+    if (t < 0 && dest) {
+        unsigned g = SEQ_GROUP(dest);
+        t = g == 0xffff ? -1 : group_seq_type(g & 0xff);
+    }
+    if (nstarts >= 8) return;
+    starts[nstarts++] = (Start){ad, ad && t >= 0 && t < 8 ? rds32(ad + 0xe0 + 4 * t) : 0, rds32(c->esp), c->esp, site};
+}
+void fme_knvse_start_after(CPU *c, uint32_t site) {
+    if (nstarts <= 0 || starts[nstarts - 1].site != site || starts[nstarts - 1].esp + 12 != c->esp) return;
+    Start s = starts[--nstarts];
+    if (!s.ad || !s.current || !s.dest || s.current == s.dest || !FIX_ON("bFixBlendSamePriority")) return;
+    uint32_t idle = rds32(s.ad + 0xe0);
+    unsigned g = SEQ_GROUP(s.dest);
+    if (!idle || rds32(idle + 0x44) != 1 || g == 0xffff || group_seq_type(g & 0xff) != 4) return;   // idle animating, weapon section
+    if (rds32(s.current + 0x44) != 3 || rds32(s.dest + 0x44) != 2 || kf_no_fix(s.dest)) return;   // ease out -> ease in
+    fix_same_priority(s.current, s.dest, idle);
+}
+
+// bFixEndKeyTimeShorterThanStopTime: a KF exported with its stop time past the last key of every track holds its last
+// pose until the stop time, and the game's position and rotation key lookups read past the end of a track's keys for
+// times after its last key. As the KF loads: when every track ends before the stop time, the sequence ends where its
+// keys end (text keys past it are pulled back to it); a position or rotation track that still ends early gets its last
+// key moved to the end. Tracks whose keys can't be read (B-spline, Euler rotations) are left as they are, and the end
+// isn't moved for a KF that has them.
+// NiTransformInterpolator: the one class whose GetRTTI (vtable +8) is 0xa3fad0; its NiTransformData at +0x2c: counts
+// rotation +8, position +0xa (u16), rotation key type +0x10 (4: Euler), key sizes rotation +0x1c, position +0x1d,
+// keys rotation +0x20, position +0x24, scale +0x28 (count +0xc, size +0x1e); every key starts with its time.
+#define FNV_TRANSFORM_INTERP_RTTI_FN 0x00a3fad0u
+static uint32_t transform_data(uint32_t interp) {
+    if (interp < 0x10000 || rds32(rds32(interp) + 8) != FNV_TRANSFORM_INTERP_RTTI_FN) return 0;
+    uint32_t d = rds32(interp + 0x2c);
+    return d >= 0x10000 ? d : 0;
+}
+static uint32_t last_key(uint32_t d, int which) {   // 0 rotation, 1 position, 2 scale: the last key's address, or 0
+    unsigned n = rds16(d + 8 + 2 * which), size = rds8(d + 0x1c + which);
+    uint32_t keys = rds32(d + 0x20 + 4 * which);
+    if (!n || !size || keys < 0x10000) return 0;
+    if (which == 0 && rds32(d + 0x10) == 4) return 0;   // Euler: the times are in its three tracks
+    return keys + size * (n - 1);
+}
+static void fix_end_time(uint32_t seq) {
+    if (!FIX_ON("bFixEndKeyTimeShorterThanStopTime")) return;
+    uint32_t n = SEQ_NBLOCKS(seq);
+    if (n > 1024 || rds32(seq + 0x14) < 0x10000) return;
+    float begin = rdsf(seq + 0x2c), end = rdsf(seq + 0x30), data_end = -1e30f;
+    int known = 1;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t interp = rds32(SEQ_BLOCK(seq, i));
+        if (!interp) continue;
+        uint32_t d = transform_data(interp);
+        if (!d) {
+            known = 0;
+            continue;
+        }
+        if (rds16(d + 8) && rds32(d + 0x10) == 4) known = 0;
+        for (int w = 0; w < 3; w++) {
+            uint32_t k = last_key(d, w);
+            if (k && rdsf(k) > data_end) data_end = rdsf(k);
+        }
+    }
+    if (known && data_end > begin && data_end < end - 1e-4f) {
+        fix_trace("EndKeyTimeShorterThanStopTime", "%s: stop time %.4f, last key %.4f", SEQ_NAME(seq), end, data_end);
+        uint32_t arr;
+        int nk = kf_keys(seq, &arr);
+        for (int i = 0; i < nk; i++) {
+            float t = rdsf(arr + 8 * i);
+            if (t > data_end && t <= end) wrsf(arr + 8 * i, data_end);
+        }
+        wrsf(seq + 0x30, data_end);
+        end = data_end;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t d = transform_data(rds32(SEQ_BLOCK(seq, i)));
+        for (int w = 0; d && w < 2; w++) {
+            uint32_t k = last_key(d, w);
+            if (k && rdsf(k) < end) wrsf(k, end);
+        }
+    }
 }

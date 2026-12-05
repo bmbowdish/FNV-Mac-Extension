@@ -138,10 +138,10 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 # kNVSE's animation overrides (fme_knvse.c): the calls to AnimData::TransitionToSequence (0x4949a0; ecx the anim data,
 # the sequence, group and sequence type pushed) from PlayGroup and the other places that pick a group's sequence. The
 # sequence argument is replaced when an override plays.
-494989 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }
-495e2a { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }
-4956ff { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }
-4973b4 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }
+494989 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); void fme_knvse_start_before(CPU *, uint32_t, uint32_t); fme_knvse_start_before(c, R_ecx, 0x494989u); c->esp = e_; c->ebp = b_; }
+495e2a { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); void fme_knvse_start_before(CPU *, uint32_t, uint32_t); fme_knvse_start_before(c, R_ecx, 0x495e2au); c->esp = e_; c->ebp = b_; }
+4956ff { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); void fme_knvse_start_before(CPU *, uint32_t, uint32_t); fme_knvse_start_before(c, R_ecx, 0x4956ffu); c->esp = e_; c->ebp = b_; }
+4973b4 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); void fme_knvse_start_before(CPU *, uint32_t, uint32_t); fme_knvse_start_before(c, R_ecx, 0x4973b4u); c->esp = e_; c->ebp = b_; }
 # kNVSE's engine fixes (fme_knvse.c, "engine fixes"), each on while its kNVSE setting is
 # bFixIdleStrafing: PlayerCharacter's movement update, the idle test that stops strafing and turning
 9ea0c8 { int fme_knvse_fix_idle_strafe(void); if (fme_knvse_fix_idle_strafe()) goto L_9ea0d8; }
@@ -156,3 +156,18 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 48f500 { uint32_t s_; int fme_knvse_fix_up_down(CPU *, uint32_t, uint32_t *); if (fme_knvse_fix_up_down(c, R_ecx, &s_)) { R_eax = s_; R_esp += 12; return; } }
 # bFixWrongAnimName, bFixShortGaitBlend: KFModel's sequence setup, before it asks the sequence for its name (KF path at ebp+8)
 43b838 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_fix_kf_load(CPU *, uint32_t); fme_knvse_fix_kf_load(c, R_ecx); c->esp = e_; c->ebp = b_; }
+# bFixBlendSamePriority: right after each of those four TransitionToSequence calls returns
+49498e { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_start_after(CPU *, uint32_t); fme_knvse_start_after(c, 0x494989u); c->esp = e_; }
+495e2f { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_start_after(CPU *, uint32_t); fme_knvse_start_after(c, 0x495e2au); c->esp = e_; }
+495704 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_start_after(CPU *, uint32_t); fme_knvse_start_after(c, 0x4956ffu); c->esp = e_; }
+4973b9 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_start_after(CPU *, uint32_t); fme_knvse_start_after(c, 0x4973b4u); c->esp = e_; }
+# bFixModReloadAnims: TESObjectWEAP::IsReloadLoop's answer replaced after it returns (al), at PlayerCharacter::ReloadAlt and
+# Actor::Reload (weapon at ebp+8, clip mod argument at ebp+0x10), InventoryMenu (weapon at ebp-0x20, the player's) and
+# Animation::Update's queued reload (weapon at ebp-0x70, actor at ebp-0x6c); and the clip mod given to GetReloadAnimGroup
+# at a looping reload's end and next round (weapon info at ebp-0x1c, ebp-0x3c)
+95d405 { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_fix_reload_loop(CPU *, uint32_t, int, uint32_t); int r_ = fme_knvse_fix_reload_loop(c, rd32(R_ebp + 0x8u), 0, rd32(R_ebp + 0x10u)); c->esp = e_; if (r_ >= 0) R_eax = (R_eax & ~0xFFu) | (uint32_t)r_; }
+8a871b { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_fix_reload_loop(CPU *, uint32_t, int, uint32_t); int r_ = fme_knvse_fix_reload_loop(c, rd32(R_ebp + 0x8u), 0, rd32(R_ebp + 0x10u)); c->esp = e_; if (r_ >= 0) R_eax = (R_eax & ~0xFFu) | (uint32_t)r_; }
+780751 { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_fix_reload_loop(CPU *, uint32_t, int, uint32_t); int r_ = fme_knvse_fix_reload_loop(c, rd32(R_ebp + 0xffffffe0u), 2, 0); c->esp = e_; if (r_ >= 0) R_eax = (R_eax & ~0xFFu) | (uint32_t)r_; }
+4913c9 { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_fix_reload_loop(CPU *, uint32_t, int, uint32_t); int r_ = fme_knvse_fix_reload_loop(c, rd32(R_ebp + 0xffffff90u), 1, rd32(R_ebp + 0xffffff94u)); c->esp = e_; if (r_ >= 0) R_eax = (R_eax & ~0xFFu) | (uint32_t)r_; }
+8bac17 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_fix_reload_anim_group(CPU *, uint32_t); fme_knvse_fix_reload_anim_group(c, rd32(R_ebp + 0xffffffe4u)); c->esp = e_; }
+8bacf1 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_fix_reload_anim_group(CPU *, uint32_t); fme_knvse_fix_reload_anim_group(c, rd32(R_ebp + 0xffffffc4u)); c->esp = e_; }
