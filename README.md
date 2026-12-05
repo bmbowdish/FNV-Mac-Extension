@@ -31,9 +31,9 @@ extender load as they are. Mods are never modified.
   `aimis_start` / `aimis_stop` clips), `bFixWeaponParentSwitch` and `bEaseWeaponHolster`; and the `respectEndKey` /
   `respectTextKeys` text keys of first person KFs with `bFixWrongAKeyInRespectEndKeyAnim`, `bFixMissingPrnKey` and
   `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE). Not done yet: its other engine fixes, additive animations,
-  interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
-  `ForceFireWeapon`...), KF files inside BSA archives, and its exports for other
-  plugins.
+  interpolator priorities, `SetAnimTextKeys`, `CloneAnimation`, KF files inside BSA archives, and its exports for
+  other plugins. Its idle and weapon commands (`ForcePlayIdle`, `ForceStopIdle`, `CreateIdleAnimForm`, `EjectWeapon`,
+  `ForceFireWeapon`, `CanFireWeapon`, `EraseCurrentAnimAction`) work.
 - NVSE's script language: expressions (`let`, arrays, strings, `ForEach`), user-defined functions and lambdas, with
   its own compiler (`fme_compile.c`, `fme_script.c`).
 - A co-save next to each save game (`<save>.fme`) for strings, arrays and saved variables.

@@ -2449,6 +2449,153 @@ static int c_isanimadditive(const FMECall *c, double *r) {
     *r = 0;   // additive animations aren't written yet
     return 1;
 }
+// ---- the idle and weapon commands ----
+// the Animation a command's "player POV" argument names: 1 the player's third person, 2 the first person view, 0 (or
+// another actor) the one the actor shows
+static uint32_t pov_ad(uint32_t actor, int pov) {
+    if (actor == player() && pov) return pov == 1 ? anim_data_3rd(actor) : pov == 2 ? anim_data_1st() : 0;
+    return anim_data(actor, -1);
+}
+static uint32_t high_process(uint32_t actor) {
+    uint32_t proc = is_actor(actor) ? rds32(actor + 0x68) : 0;
+    return proc && rds32(proc + 0x28) == 0 ? proc : 0;
+}
+// sets the process's queued idle flags and has Actor::HandleQueuedAnimFlags act on them now
+static void queue_idle_flag(uint32_t actor, uint32_t flag) {
+    uint32_t proc = rds32(actor + 0x68);
+    fx->call_this(rds32(rds32(proc) + 0x614), proc, 1, &flag);
+    fx->call_this(0x008ba600u, actor, 0, NULL);
+}
+// ForcePlayIdle idle [pov]: plays the idle at once, as the game does for a queued one (AnimData::PlayIdle)
+static int c_forceplayidle(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t actor = c->this_obj, idle = a[0].u;
+    if (!is_actor(actor) || !rds32(actor + 0x68) || !idle || FORM_TYPE(idle) != 0x48) return 1;
+    uint32_t proc = rds32(actor + 0x68);
+    fx->call_this(rds32(rds32(proc) + 0x71c), proc, 1, &idle);   // the queued idle, which IsIdlePlayingEx reads
+    uint32_t ad = pov_ad(actor, opt_int(&a[1], 0));
+    if (!ad) return 1;
+    uint32_t p[4] = {idle, actor, rds8(idle + 0x38) & 0x3fu, 3};
+    fx->call_this(0x00497f20u, ad, 4, p);
+    *r = 1;
+    return 1;
+}
+// ForceStopIdle [pov]
+static int c_forcestopidle(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t actor = c->this_obj, ad = is_actor(actor) ? pov_ad(actor, opt_int(&a[0], 0)) : 0;
+    if (!ad) return 1;
+    uint32_t p[2] = {1, 0};
+    fx->call_this(0x00498910u, ad, 2, p);   // AnimData's idle stop
+    *r = 1;
+    return 1;
+}
+// CreateIdleAnimForm path [sequence type]: a new idle form playing that KF, for this session
+static int c_createidleanimform(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    int type = opt_int(&a[1], 7);   // the special idle sequence
+    uint32_t idle = fx->alloc(0x54);
+    if (!idle) return 1;
+    memset(fx->g2h(idle), 0, 0x54);
+    fx->call_this(0x005fe040u, idle, 0, NULL);   // TESIdleForm's constructor
+    size_t n = strlen(p) + 1;
+    uint32_t gs = fx->alloc((uint32_t)n);
+    if (gs) {
+        memcpy(fx->g2h(gs), p, n);
+        fx->call_this(rds32(rds32(idle + 0x18) + 0x18), idle + 0x18, 1, &gs);   // TESModel::SetModelPath
+        fx->free(gs);
+    }
+    wrs8(idle + 0x38, (uint8_t)(0x40 + type));
+    uint32_t id = FORM_ID(idle);
+    *r = 0;
+    memcpy(r, &id, 4);
+    return 1;
+}
+// EjectWeapon: a ranged weapon's eject animation, at once
+static int c_ejectweapon(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t actor = c->this_obj, w = is_actor(actor) && rds32(actor + 0x68) ? weapon_of(actor) : 0;
+    if (w && rds8(w + 0xf4) > 2) queue_idle_flag(actor, 0x20000);   // not melee
+    return 1;
+}
+// ForceFireWeapon: the actor's next attack group, at once
+static int c_forcefireweapon(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t actor = c->this_obj, ad = is_actor(actor) && rds32(actor + 0x68) ? anim_data_3rd(actor) : 0;
+    if (!ad) return 1;
+    uint32_t zero = 0, g;
+    switch ((char)fx->call_this(0x00495e40u, ad, 1, &zero)) {   // the a: key's attack
+    case '3': g = 0x26; break;
+    case '4': g = 0x2c; break;
+    case '5': g = 0x32; break;
+    case '6': g = 0x38; break;
+    case '7': g = 0x3e; break;
+    case '8': g = 0x44; break;
+    case 'l': g = 0x1a; break;
+    default: {
+        uint32_t w = weapon_of(actor);
+        g = w && rds8(w + 0x11d) != 0xff ? rds8(w + 0x11d) : 0x20;   // the weapon's attack animation, else AttackRight
+    }
+    }
+    wrs32(actor + 0x110, g);
+    queue_idle_flag(actor, 1);
+    *r = 1;
+    return 1;
+}
+// EraseCurrentAnimAction: the process forgets its current action and its sequence
+static int c_erasecurrentanimaction(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t proc = high_process(c->this_obj);
+    if (!proc) return 1;
+    wrs16(proc + 0x2ec, 0xffff);
+    wrs32(proc + 0x2f0, 0);
+    *r = 1;
+    return 1;
+}
+// CanFireWeapon: whether an attack would start now (the player's controls, the actor's state, ammo, and where the
+// weapon sequence is: an aim fully in, or an attack past its stop)
+static int c_canfireweapon(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t actor = c->this_obj, proc = is_actor(actor) ? rds32(actor + 0x68) : 0;
+    if (!proc) return 1;
+    uint32_t pl = player();
+    int is_pl = actor == pl;
+    if (is_pl) {
+        uint32_t im = rds32(0x011d8a80u);
+        if ((im && rds8(im + 0xc) == 2) || (rds8(pl + 0x680) & 8)) return 1;
+    }
+    if (rds32(actor + 0x108) != 0) return 1;   // dead, dying, unconscious...
+    uint32_t hp = rds32(proc + 0x28) == 0 ? proc : 0;
+    if (hp) {
+        int16_t act = (int16_t)rds16(hp + 0x2ec);
+        if (act == 9 || act == 10) return 1;   // reloading
+    }
+    if (!(fx->call_this(0x008a16d0u, actor, 0, NULL) & 0xff)) return 1;   // weapon not drawn
+    uint32_t w = weapon_of(actor);
+    if (w && rds8(w + 0xf4) > 2 && rds32(proc + 0x28) <= 1) {   // a ranged weapon needs a round
+        uint32_t ammo = rds32(proc + 0x118);
+        if (ammo && rds32(ammo + 4) == 0) return 1;
+    }
+    uint32_t ad = anim_data(actor, -1), seq = ad ? rds32(ad + 0xe0 + 4 * 4) : 0, g = seq ? rds32(seq + 0x74) : 0;
+    if (!g) return 1;
+    unsigned id = rds16(g + 0x10) & 0xff;
+    groups_init();
+    if (id < NGROUPS && !strncasecmp(group_names[id], "Aim", 3)) {   // Aim .. AimISDown: fully in
+        if (rds32(seq + 0x44) != 1) return 1;
+        for (int k = 5; k <= 6; k++) {
+            uint32_t ps = rds32(ad + 0xe0 + 4 * k);
+            if (ps && rds32(ps + 0x44) != 1) return 1;
+        }
+    } else if (fx->call_this(0x004937e0u, g, 0, NULL) & 0xff) {   // an attack
+        int loop = id >= 0x4a && id <= 0x55;   // attack loops and spins go on
+        if (!loop && rds32(ad + 0x5c + 4 * 4) != 3) return 1;   // the next attack starts at its stop
+    } else
+        return 1;
+    *r = 1;
+    return 1;
+}
 static int c_zero(const FMECall *c, double *r) {
     (void)c;
     *r = 0;
@@ -2469,22 +2616,22 @@ static const struct {
     const char *params;
     FMEExecute fn;
 } impl[] = {
-    {"ForcePlayIdle", "", 0, 1, "3d81", c_zero},
+    {"ForcePlayIdle", "", 0, 1, "3d81", c_forceplayidle},
     {"SetWeaponAnimationPath", "", 0, 0, "3d010100", c_setweaponanimationpath},
     {"SetActorAnimationPath", "", 0, 0, "01010081bd81", c_setactoranimationpath},
     {"PlayAnimationPath", "", 0, 1, "0081", c_playanimationpath},
-    {"ForceStopIdle", "", 0, 1, "81", c_zero},
+    {"ForceStopIdle", "", 0, 1, "81", c_forcestopidle},
     {"kNVSEReset", "", 0, 0, "", c_knvsereset},
     {"PlayGroupAlt", "", 0, 1, "0a81", c_playgroupalt},
-    {"CreateIdleAnimForm", "", 1, 0, "0081", c_zero},
-    {"EjectWeapon", "", 0, 1, "", c_zero},
+    {"CreateIdleAnimForm", "", 1, 0, "0081", c_createidleanimform},
+    {"EjectWeapon", "", 0, 1, "", c_ejectweapon},
     {"GetPlayingAnimBySequenceType", "GetAnimByType", 3, 1, "0181", c_getplayinganimbysequencetype},
     {"GetPlayingAnimSequencePaths", "GetAnimsByType", 3, 1, "81", c_getplayinganimsequencepaths},
     {"GetAnimationAttributes", "GetAnimAttrs", 3, 0, "00", c_getanimationattributes},
     {"GetAnimationsByAnimGroup", "GetAnimsByGroup", 3, 1, "0a81", c_getanimationsbyanimgroup},
-    {"ForceFireWeapon", "", 0, 1, "", c_zero},
+    {"ForceFireWeapon", "", 0, 1, "", c_forcefireweapon},
     {"SetAnimTextKeys", "", 0, 0, NULL, c_zero},   // NVSE expression arguments (arrays): fme_knvse_expr
-    {"EraseCurrentAnimAction", "", 0, 1, "", c_zero},
+    {"EraseCurrentAnimAction", "", 0, 1, "", c_erasecurrentanimaction},
     {"SetAnimCurrentTime", "", 0, 1, "0002", c_setanimcurrenttime},
     {"CopyAnimationsToForm", "", 0, 0, "3d3d", c_copyanimationstoform},
     {"IsAnimSequencePlaying", "", 0, 1, "00", c_isanimsequenceplaying},
@@ -2524,7 +2671,7 @@ static const struct {
     {"PlayAnimSequenceEx", "", 0, 1, "00808182", c_playanimsequenceex},
     {"SetAnimSequenceFrequencyAlt", "", 0, 1, "000280", c_setanimsequencefrequencyalt},
     {"LoadAnimation", "LoadAnim", 0, 1, "0001", c_loadanimation},
-    {"CanFireWeapon", "", 0, 1, "", c_zero},
+    {"CanFireWeapon", "", 0, 1, "", c_canfireweapon},
     {"GetkNVSESetting", "", 0, 0, "00", c_getknvsesetting},
     {"SetkNVSESetting", "", 0, 0, "0000", c_setknvsesetting},
     {"kNVSEToggleSetting", "", 0, 0, "00", c_knvsetogglesetting},
