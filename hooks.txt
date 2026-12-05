@@ -135,3 +135,10 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 850447 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_save_refused(CPU *); if (fme_save_refused(c)) R_eax &= ~0xffu; c->esp = e_; c->ebp = b_; }
 7cbdcc { int fme_menu_save_refused(void); if (fme_menu_save_refused()) R_eax &= ~0xffu; }
 8509c7 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_quicksave_message(CPU *); fme_quicksave_message(c); c->esp = e_; }
+# kNVSE's animation overrides (fme_knvse.c): the calls to AnimData::TransitionToSequence (0x4949a0; ecx the anim data,
+# the sequence, group and sequence type pushed) from PlayGroup and the other places that pick a group's sequence. The
+# sequence argument is replaced when an override plays.
+494989 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }
+495e2a { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }
+4956ff { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }
+4973b4 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_transition(CPU *, uint32_t); fme_knvse_transition(c, R_ecx); c->esp = e_; c->ebp = b_; }

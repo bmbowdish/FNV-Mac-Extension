@@ -3328,7 +3328,10 @@ static const struct {
     {"SetStickDisabled", 0, "0101", c_none2},
 };
 static uint8_t ret_of[0x8000];
+int fme_knvse_ret_type(uint16_t op);   // fme_knvse.c
 int fme_plugin_ret_type(uint16_t op) {
+    int k = fme_knvse_ret_type(op);
+    if (k >= 0) return k;
     return op < 0x8000 ? ret_of[op] : 0;
 }
 // fills cmd (and p: up to 22 parameters) when this file implements the command
@@ -3350,10 +3353,12 @@ int fme_plugin_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p)
             if (op < 0x8000) ret_of[op] = (uint8_t)impl[i].ret;
             return 1;
         }
-    return 0;
+    int fme_knvse_impl(const char *, uint16_t, FMECommand *, FMEParam *);   // kNVSE's (fme_knvse.c)
+    return fme_knvse_impl(name, op, cmd, p);
 }
 int fme_plugin_has(const char *name) {   // for the mod manager's compatibility report
     for (size_t i = 0; i < sizeof impl / sizeof impl[0]; i++)
         if (!strcasecmp(impl[i].name, name)) return 1;
-    return 0;
+    int fme_knvse_has(const char *);
+    return fme_knvse_has(name);
 }

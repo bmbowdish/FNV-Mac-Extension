@@ -8,13 +8,22 @@ Mac port. This project provides those script commands as native code, so that pl
 extender load as they are. Mods are never modified.
 
 - **Work in progress.** Not every command exists yet.
-- **It is not xNVSE, JIP LN NVSE or JohnnyGuitar NVSE**, and contains none of their files. Get those, and every
+- **It is not xNVSE, JIP LN NVSE, JohnnyGuitar NVSE or kNVSE**, and contains none of their files. Get those, and every
   mod, from their authors' own download pages.
 - **It does nothing on its own.** It is built into the port, which needs your own copy of the game.
 
 ## What it covers
 
 - Script commands of xNVSE, JIP LN NVSE and JohnnyGuitar NVSE, written again as native code.
+- kNVSE's animation overrides and commands (`fme_knvse.c`): KF files under `Data\Meshes\AnimGroupOverride`
+  (plugin, form ID and conditional `_male` / `_female` / `_1stperson` / `_mod1`..`_mod3` folders), its JSON files
+  (`folder`, `mod`, `form`, `condition`, `pollCondition`, `priority`, `matchBaseAnimGroup`),
+  `kNVSE_overrides.json`, random, `_order_` and up/down variants, the `Script:`, `scriptLine:` and `SoundPath:` text
+  keys, the `kNVSE:` movement events, `kNVSE.ini` settings, and its 60 script commands under its own opcodes, so
+  mods that check for kNVSE find it (version 46). Not done yet: its blending fixes, additive animations,
+  interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
+  `ForceFireWeapon`...), `_start` / `_stop` transitions, KF files inside BSA archives, and its exports for other
+  plugins.
 - NVSE's script language: expressions (`let`, arrays, strings, `ForEach`), user-defined functions and lambdas, with
   its own compiler (`fme_compile.c`, `fme_script.c`).
 - A co-save next to each save game (`<save>.fme`) for strings, arrays and saved variables.
@@ -43,6 +52,7 @@ This repository is a submodule of the port and is built by the port's Makefile t
 | `FME=0` | Turn the extension off |
 | `FME_AUTORUN="step;step"`, `FME_AUTORUN_FILE=file` | Steps run once the game is loaded: `@wait N`, `@t <console line>`, `@script <file>`, `@compare <plugin.esp>`, `@shot`, `@keydown` / `@keyup`, or a plain console line |
 | `FME_SHOW_COMPILE`, `FME_SHOW_TRANSLATION`, `FME_ECHO_LOG`, `FME_TRACE_SCRIPT` | Compiler and script tracing |
+| `FME_TRACE_KNVSE` | Log which animation each actor gets and how kNVSE's KF files attach |
 
 ## Layout
 
@@ -51,6 +61,7 @@ This repository is a submodule of the port and is built by the port's Makefile t
 | `fme.h`, `fme.c`, `fme_host.h` | The plugin API, the core, and what the host port calls |
 | `fme_nvse*.c`, `fme_expr.c`, `fme_compile.c`, `fme_script.c` | NVSE's commands, expressions and compiler |
 | `fme_jip.c` | JIP LN NVSE and JohnnyGuitar NVSE commands |
+| `fme_knvse.c` | kNVSE's animation overrides, commands and events |
 | `fme_cosave.c`, `fme_compat.c` | The co-save; which extender commands a mod uses |
 | `nvse_cmds.inc`, `plugin_names.txt`, `nvse_table.py`, `tools/` | Command names, opcodes and parameter types, and the tools that list them |
 | `hooks.txt`, `cmdtable_patch.txt`, `cmdtable_patch.py`, `fme.mk` | Hooks into the translated game, the bigger script command table, the build fragment |

@@ -2180,6 +2180,25 @@ double fme_call_script(uint32_t id, const double *args, int n, uint32_t this_obj
     return v;
 }
 
+// for kNVSE's scripts (fme_knvse.c): a script or user function (a Script, or a lambda's form) called on a reference
+// with arguments given as values: by form id (lambdas too), or a Script not in the form table (id 0)
+double fme_call_script_vals(uint32_t s, uint32_t id, uint32_t this_obj, const Val *args, int n) {
+    if (!s && !id) return 0;
+    EV a[8];
+    if (n > 8) n = 8;
+    for (int i = 0; i < n; i++)
+        a[i] = args[i].type == V_STR    ? ev_str(args[i].s)
+               : args[i].type == V_FORM ? ev_form(args[i].form)
+               : args[i].type == V_ARR  ? ev_arr(args[i].arr)
+                                        : ev_num(args[i].n);
+    EV r = id ? call_script(id, a, n, this_obj, 0) : call_script_s(s, 0, a, n, this_obj, 0);
+    for (int i = 0; i < n; i++)
+        ev_free(&a[i]);
+    double v = to_num(&r);
+    ev_free(&r);
+    return v;
+}
+
 // ---- NVSE: data a mod keeps for the session, the local time, GetSelfAlt, PluginVersion, PrintF ----
 // (behaviour from xNVSE's source, Commands_Scripting.cpp; written here)
 // Get/SetModLocalData key [value], ModLocalDataExists key, RemoveModLocalData key, GetAllModLocalData: values (a
@@ -2295,7 +2314,7 @@ static int c_getselfalt(const FMECall *c, double *r) {
 }
 // PluginVersion name version: a script's statement of what it needs. Nothing happens when the plugin is there and new
 // enough ("nvse": the packed version, 6.4.9 here; the plugins whose commands run natively: JIP LN NVSE 5730,
-// JohnnyGuitarNVSE 528). Otherwise a message box says so, once per plugin name, and the script stops at this line.
+// JohnnyGuitarNVSE 528, kNVSE 46). Otherwise a message box says so, once per plugin name, and the script stops at this line.
 void fme_message_box(const char *text);
 static int c_pluginversion(const FMECall *c, double *r) {
     ARGS(3, 0);
@@ -2315,6 +2334,7 @@ static int c_pluginversion(const FMECall *c, double *r) {
             long have = !strcasecmp(name, "nvse")               ? 0x06040090
                         : !strcasecmp(name, "JIP LN NVSE")      ? 5730
                         : !strcasecmp(name, "JohnnyGuitarNVSE") ? 528
+                        : !strcasecmp(name, "kNVSE")            ? 46
                                                                 : -1;
             if (have < 0)
                 snprintf(
@@ -3827,6 +3847,16 @@ static int c_dispatcheventalt(const FMECall *c, double *r) {
     dispatch(name, c->this_obj, args, na - 1);
     *r = 1;
     DONE;
+}
+// an event a native plugin sends (kNVSE's, fme_knvse.c): its handlers called with the arguments and the reference
+static int event_has_handlers(const char *name);
+void fme_plugin_event(const char *name, uint32_t this_obj, const Val *args, int n) {
+    char key[64];
+    snprintf(key, sizeof key, "%s", name);
+    for (char *d = key; *d; d++)
+        *d = (char)tolower((unsigned char)*d);
+    if (!event_has_handlers(key)) return;
+    dispatch(key, this_obj, args, n);
 }
 // what a script hears of the event it is handling (GetCurrentEventName, fme_nvse_strings.c)
 const char *fme_current_event(void) {

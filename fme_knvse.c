@@ -1,0 +1,2529 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Braden Bowdish
+// FME: kNVSE's interface, written again for this port. kNVSE (by korri123, GPL-3.0, https://github.com/korri123/kNVSE)
+// replaces actors' animations with KF files from Data\Meshes\AnimGroupOverride and gives scripts commands to play and
+// query animations. Mods expect three things of it, and this file gives them in its own code:
+//   - its folders and JSON files: animation packs drop KF files under AnimGroupOverride and they play in place of the
+//     game's own (conditional subfolders, variants played at random or in order, JSON conditions and priorities);
+//   - its script commands at its opcodes (base 0x3920, the order kNVSE registers them in) with its parameter types,
+//     and the plugin itself as "kNVSE", version 46, for IsPluginInstalled / GetPluginVersion / PluginVersion;
+//   - its text keys in KF files (Script:, scriptLine:, SoundPath:) and its events for SetEventHandler
+//     (kNVSE:OnMoveFlagsChange, kNVSE:OnSneak ... kNVSE:OnTurnRightEnd).
+// kNVSE's documentation and source were read to learn those interfaces (names, opcodes, parameter types, folder and key
+// conventions) and the game's own functions it calls. None of its code is copied or translated here. Its blend and
+// timing fixes (bBlendSmoothing and the rest) are not written: their settings exist (GetkNVSESetting answers with
+// kNVSE's defaults) but change nothing yet.
+//
+// How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
+// AnimData::TransitionToSequence (0x4949a0). hooks.txt runs fme_knvse_transition at the four calls kNVSE also takes
+// (0x494989, 0x495e2a, 0x4956ff, 0x4973b4); it finds the override for that actor and group and puts its sequence in
+// place of the game's. A KF is loaded once (ModelLoader::LoadKFModel) and attached to each actor's AnimData the first
+// time it plays there (AnimData::LoadAnimation); the group's entry in the actor's animation map is put back as it was,
+// so the game's own random picks never land on an override when its condition is false.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <pthread.h>
+#include <fnmatch.h>
+#include "rt32.h"
+#include "fme.h"
+#include "fme_arrays.h"
+
+const FMEInterface *fme_api(void);
+uint32_t fme_str_new(const char *s, uint8_t mod);
+uint32_t fme_script_from_source(const char *);
+double fme_call_script_vals(uint32_t s, uint32_t id, uint32_t this_obj, const Val *args, int n);   // fme_expr.c
+void fme_plugin_event(const char *name, uint32_t this_obj, const Val *args, int n);         // fme_expr.c
+static const FMEInterface *fx;
+
+#define KNVSE_VERSION 46
+#define FORM_ID(f) rds32((f) + 0xc)
+#define FORM_TYPE(f) rds8((f) + 4)
+
+// ---- the game ----
+#define FNV_PLAYER 0x011dea3cu
+#define FNV_DATA_HANDLER 0x011c3f2cu
+#define FNV_MODEL_LOADER 0x011c3b3cu        // ModelLoader*
+#define FNV_LOAD_KF 0x004471c0u             // ModelLoader::LoadKFModel(path) -> KFModel* (thiscall)
+#define FNV_ANIM_LOAD 0x00490500u           // AnimData::LoadAnimation(KFModel*, bool) (thiscall)
+#define FNV_ANIM_PLAY_GROUP 0x00494740u     // AnimData::PlayGroup(group, flags, loop, sequence type) (thiscall)
+#define FNV_ANIM_ACTOR_GROUP 0x00897910u    // Actor::GetAnimGroupId(group, weapon info, false, anim data) (thiscall)
+#define FNV_MAP_LOOKUP 0x0049c390u          // NiTPointerMap<AnimSequenceBase*>::Lookup(key, &out) (thiscall)
+#define FNV_MGR_LOOKUP 0x0047a520u          // NiControllerManager::GetSequenceByName(&name) (thiscall)
+#define FNV_MGR_ACTIVATE 0x0047aab0u        // NiControllerManager::ActivateSequence(seq, prio, startOver, weight, easeIn, sync)
+#define FNV_MGR_DEACTIVATE 0x0047b220u      // NiControllerManager::DeactivateSequence(seq, easeOut)
+#define FNV_MGR_CROSSFADE 0x00a2e280u       // NiControllerManager::CrossFade(src, dst, blend, prio, startOver, weight, sync)
+#define FNV_MGR_BLEND_FROM_POSE 0x00a2f800u // NiControllerManager::BlendFromPose(seq, destFrame, duration, prio, sync)
+#define FNV_SEQ_START_BLEND 0x00a350d0u     // NiControllerSequence::StartBlend(dst, dur, destFrame, prio, srcW, dstW, sync)
+#define FNV_AUDIO 0x011f6d98u               // BSAudioManager
+#define FNV_SOUND_BY_PATH 0x00ad7480u       // BSAudioManager::GetSoundHandleByFilePath(&handle, path, flags, 0) (thiscall)
+#define FNV_SOUND_PLAY 0x00ad8830u          // BSSoundHandle::Play(flag) (thiscall)
+#define FNV_SOUND_FOLLOW 0x00ad8f20u        // BSSoundHandle::SetObjectToFollow(node) (thiscall)
+#define FNV_GROUP_INFO 0x011977d8u          // the animation groups: 245 of {name, ..., sequence type +8, key type +0xc}
+#define FNV_MOVE_NAMES 0x01197798u          // "Sneak", "Swim", "Fly"
+#define FNV_HAND_NAMES 0x011977a8u          // "H2H" ... "1LM": hand types 1 to 11
+#define NI_RTTI_CONTROLLER_MANAGER 0x011f36acu
+enum { NGROUPS = 245, GI_SIZE = 0x24 };
+// AnimData: actor +4, group ids [8] +0x4c, time passed +0xd0, controller manager +0xd8, group map +0xdc,
+// sequences playing [8] +0xe0, movement speed +0x10c
+#define AD_ACTOR(ad) rds32((ad) + 4)
+#define AD_MGR(ad) rds32((ad) + 0xd8)
+#define AD_MAP(ad) rds32((ad) + 0xdc)
+// NiControllerSequence: name +8, text keys +0x20, cycle +0x24, frequency +0x28, begin/end key time +0x2c/+0x30,
+// last scaled time +0x3c, state +0x44, offset +0x48, dest frame +0x54; BSAnimGroupSequence: TESAnimGroup* +0x74 (in this exe)
+// (its group id at +0x10)
+#define SEQ_NAME(s) ((const char *)gp(rds32((s) + 8)))
+static inline unsigned SEQ_GROUP(uint32_t s) {   // a BSAnimGroupSequence's group id; 0xffff for a plain sequence
+    uint32_t g = s ? rds32(s + 0x74) : 0;
+    return g >= 0x10000 && g < 0xF0000000u ? rds16(g + 0x10) : 0xffffu;
+}
+#define KF_GROUP(kf) (rds32((kf) + 8) >= 0x10000 ? rds16(rds32((kf) + 8) + 0x10) : 0xffffu)   // KFModel's TESAnimGroup
+
+static uint32_t fbits(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return u;
+}
+static uint32_t player(void) {
+    return rds32(FNV_PLAYER);
+}
+static int is_actor(uint32_t r) {
+    return r >= 0x10000 && (FORM_TYPE(r) == 0x3b || FORM_TYPE(r) == 0x3c);
+}
+static uint32_t base_of(uint32_t r) {
+    return r ? rds32(r + 0x20) : 0;
+}
+static uint32_t anim_data_3rd(uint32_t actor) {
+    if (!is_actor(actor)) return 0;
+    // the process keeps the third-person anim data (its virtual 0x6E); the actor's own getter
+    // answers with the player's current view, first person included
+    uint32_t proc = rds32(actor + 0x68);
+    if (proc) {
+        uint32_t ad = fx->call_this(rds32(rds32(proc) + 0x1b8), proc, 0, NULL);
+        if (ad) return ad;
+    }
+    if (actor == player()) return 0;
+    return fx->call_this(rds32(rds32(actor) + 0x1e4), actor, 0, NULL);
+}
+static uint32_t anim_data_1st(void) {
+    uint32_t p = player();
+    return p ? rds32(p + 0x690) : 0;
+}
+static int player_in_1st(void) {
+    uint32_t p = player();
+    return p && !rds8(p + 0x64c);
+}
+// the anim data a command means: -1 the player's current view, 1 first person, 0 third (NPCs: always theirs)
+static uint32_t anim_data(uint32_t actor, int fp) {
+    if (actor && actor == player()) {
+        if (fp < 0) fp = player_in_1st();
+        if (fp) return anim_data_1st();
+    }
+    return anim_data_3rd(actor);
+}
+static int ad_is_1st(uint32_t ad) {
+    return ad && ad == anim_data_1st();
+}
+// the weapon in the actor's hands: the middle-high process keeps its inventory entry at +0x114 (base form at +8)
+static uint32_t weapon_info(uint32_t actor) {
+    uint32_t proc = actor ? rds32(actor + 0x68) : 0;
+    if (!proc || rds32(proc + 0x28) > 1) return 0;
+    return rds32(proc + 0x114);
+}
+static uint32_t weapon_of(uint32_t actor) {
+    uint32_t wi = weapon_info(actor);
+    return wi ? rds32(wi + 8) : 0;
+}
+static uint8_t weapon_mod_flags(uint32_t actor) {
+    uint32_t wi = weapon_info(actor), list = wi ? rds32(wi) : 0;
+    for (uint32_t n = list; n; n = rds32(n + 4)) {   // the entry's extra data lists
+        uint32_t xl = rds32(n);
+        if (!xl) continue;
+        uint32_t type = 0x8d, x = fx->call_this(0x00410220u, xl, 1, &type);   // BaseExtraList::GetByType
+        if (x) return rds8(x + 0xc);
+    }
+    return 0;
+}
+static uint32_t race_of(uint32_t actor) {
+    uint32_t b = base_of(actor);
+    return b && FORM_TYPE(b) == 0x2a ? rds32(b + 0x110) : 0;
+}
+static int is_female(uint32_t actor) {
+    uint32_t b = base_of(actor);
+    return b && FORM_TYPE(b) == 0x2a && (rds32(b + 0x34) & 1);
+}
+static int is_human(uint32_t actor) {
+    uint32_t b = base_of(actor);
+    return b && FORM_TYPE(b) == 0x2a;
+}
+// crippled legs: LeftMobilityCondition (29) or RightMobilityCondition (30) at 0
+static int legs_hurt(uint32_t actor) {
+    uint32_t avo = actor + 0xa4;
+    for (uint32_t av = 29; av <= 30; av++) {
+        uint32_t a[1] = {av};
+        // ActorValueOwner::GetActorValueInt (virtual 2): the integer value in eax
+        if ((int32_t)fx->call_this(rds32(rds32(avo) + 8), avo, 1, a) <= 0) return 1;
+    }
+    return 0;
+}
+
+// ---- plugins (the data handler's loaded files) ----
+static int mod_count(void) {
+    uint32_t d = rds32(FNV_DATA_HANDLER);
+    return d ? (int)rds32(d + 0x218) : 0;
+}
+static const char *mod_name(int i) {
+    uint32_t d = rds32(FNV_DATA_HANDLER), f = d && i >= 0 && i < 255 ? rds32(d + 0x21c + 4u * (uint32_t)i) : 0;
+    return f ? (const char *)gp(f + 0x20) : NULL;
+}
+static int mod_index(const char *name) {
+    for (int i = 0, n = mod_count(); i < n; i++) {
+        const char *m = mod_name(i);
+        if (m && !strcasecmp(m, name)) return i;
+    }
+    return -1;
+}
+
+// ---- animation groups ----
+static char group_names[NGROUPS][40], move_names[3][8], hand_names[11][8];
+static int groups_ready;
+static void groups_init(void) {
+    if (groups_ready) return;
+    for (int i = 0; i < NGROUPS; i++) {
+        const char *n = gp(rds32(FNV_GROUP_INFO + GI_SIZE * (uint32_t)i));
+        snprintf(group_names[i], sizeof group_names[i], "%s", n ? n : "");
+    }
+    for (int i = 0; i < 3; i++)
+        snprintf(move_names[i], sizeof move_names[i], "%s", (const char *)gp(rds32(FNV_MOVE_NAMES + 4u * (uint32_t)i)));
+    for (int i = 0; i < 11; i++)
+        snprintf(hand_names[i], sizeof hand_names[i], "%s", (const char *)gp(rds32(FNV_HAND_NAMES + 4u * (uint32_t)i)));
+    groups_ready = 1;
+}
+static int group_seq_type(unsigned base) {
+    return base < NGROUPS ? (int)rds32(FNV_GROUP_INFO + GI_SIZE * base + 8) : -1;
+}
+static int group_named(const char *s) {
+    for (int i = 0; i < NGROUPS; i++)
+        if (group_names[i][0] && !strcasecmp(group_names[i], s)) return i;
+    return -1;
+}
+static int starts_ci(const char *s, const char *p) {
+    return !strncasecmp(s, p, strlen(p));
+}
+// "2hrreloadp" -> the full group id (group | hand << 8 | move << 12 | power armor << 15); -1 when it is no group
+static int group_of_stem(const char *stem) {
+    groups_init();
+    int best = -1;
+    size_t best_pre = 0;
+    for (int m = 0; m <= 3; m++)
+        for (int order = 0; order < 2; order++)
+            for (int pa = 0; pa <= 1; pa++)
+                for (int h = 0; h <= 11; h++) {
+                    if (!pa && order) continue;
+                    char pre[32];
+                    const char *mv = m ? move_names[m - 1] : "", *hd = h ? hand_names[h - 1] : "";
+                    if (order)
+                        snprintf(pre, sizeof pre, "pa%s%s", mv, hd);
+                    else
+                        snprintf(pre, sizeof pre, "%s%s%s", mv, pa ? "pa" : "", hd);
+                    if (!starts_ci(stem, pre)) continue;
+                    int g = group_named(stem + strlen(pre));
+                    if (g < 0) continue;
+                    if (best < 0 || strlen(pre) > best_pre) {
+                        best = g | h << 8 | m << 12 | pa << 15;
+                        best_pre = strlen(pre);
+                    }
+                }
+    return best;
+}
+static int is_up_down(unsigned base, int *pair) {   // "AimUp" -> its group without Up / Down
+    const char *n = group_names[base & 0xff];
+    size_t l = strlen(n);
+    char b[40];
+    if (l > 2 && !strcasecmp(n + l - 2, "up")) {
+        snprintf(b, sizeof b, "%.*s", (int)(l - 2), n);
+    } else if (l > 4 && !strcasecmp(n + l - 4, "down")) {
+        snprintf(b, sizeof b, "%.*s", (int)(l - 4), n);
+    } else
+        return 0;
+    *pair = group_named(b);
+    return *pair >= 0;
+}
+
+// ---- paths: KF paths as the game names them, relative to Data\Meshes, backslashes, lower case ----
+static void norm_path(char *s) {
+    for (; *s; s++) {
+        if (*s == '/') *s = '\\';
+        *s = (char)tolower((unsigned char)*s);
+    }
+}
+static const char *base_name(const char *p) {
+    const char *b = p;
+    for (const char *q = p; *q; q++)
+        if (*q == '\\' || *q == '/') b = q + 1;
+    return b;
+}
+// a folder or file under the game folder, every part matched without regard to case; 0 when it isn't there
+static int find_ci(const char *rel, char *out, size_t n) {
+    snprintf(out, n, "%s", rt_game_dir);
+    char parts[1024];
+    snprintf(parts, sizeof parts, "%s", rel);
+    for (char *save = NULL, *part = strtok_r(parts, "/\\", &save); part; part = strtok_r(NULL, "/\\", &save)) {
+        DIR *d = opendir(out);
+        if (!d) return 0;
+        struct dirent *e;
+        int hit = 0;
+        while ((e = readdir(d)))
+            if (!strcasecmp(e->d_name, part)) {
+                size_t l = strlen(out);
+                snprintf(out + l, n - l, "/%s", e->d_name);
+                hit = 1;
+                break;
+            }
+        closedir(d);
+        if (!hit) return 0;
+    }
+    return 1;
+}
+static int is_dir(const char *p) {
+    struct stat st;
+    return !stat(p, &st) && S_ISDIR(st.st_mode);
+}
+
+// ---- the registry: sets of KF files and who they are for ----
+enum { C_NONE, C_MALE, C_FEMALE, C_HUMAN, C_HURT, C_MOD1, C_MOD2, C_MOD3 };
+enum { K_NORMAL, K_START, K_STOP, K_PARTIAL, K_AMMO_SWAP, K_ADDITIVE, K_CUSTOM };
+typedef struct {
+    char *path;      // relative to Data\Meshes
+    int group;       // full group id; -1: matched by file name (idles)
+    uint8_t cond, kind, off;
+} KFile;
+typedef struct {
+    char src[200];   // where it came from: "folder" path, "script", a JSON file
+    int fp;          // 1: the player's first person skeleton
+    int enabled, poll, match_base, ordered;
+    int cls, prio, seq;   // ranking: class (3 script, 2 JSON, 1 folder), priority, registration order
+    uint32_t cond_form;   // a user function (script registrations)
+    uint32_t cond_script; // a compiled JSON condition
+    char *cond_text;
+    KFile *f;
+    int nf, cap;
+} Set;
+enum { T_FORM, T_MOD, T_ALL };
+typedef struct {
+    uint8_t kind;
+    uint32_t key;   // form id / mod index
+    int set;
+} Entry;
+static Set *sets;
+static int nsets, capsets;
+static Entry *entries;
+static int nentries, capentries;
+static int seq_counter;
+static pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
+static int scanned;
+// kNVSE_overrides.json: sources and files the player turned off
+static char **disabled_src, **disabled_files;
+static int ndisabled_src, ndisabled_files;
+
+static int new_set(const char *src, int fp, int cls) {
+    if (nsets == capsets) {
+        capsets = capsets ? capsets * 2 : 64;
+        sets = realloc(sets, sizeof *sets * (size_t)capsets);
+    }
+    Set *s = &sets[nsets];
+    memset(s, 0, sizeof *s);
+    snprintf(s->src, sizeof s->src, "%s", src);
+    norm_path(s->src);
+    s->fp = fp;
+    s->enabled = 1;
+    s->cls = cls;
+    s->seq = ++seq_counter;
+    for (int i = 0; i < ndisabled_src; i++)
+        if (!strcasecmp(disabled_src[i], s->src)) s->enabled = 0;
+    return nsets++;
+}
+static void add_entry(int kind, uint32_t key, int set) {
+    for (int i = 0; i < nentries; i++)
+        if (entries[i].kind == kind && entries[i].key == key && entries[i].set == set) return;
+    if (nentries == capentries) {
+        capentries = capentries ? capentries * 2 : 256;
+        entries = realloc(entries, sizeof *entries * (size_t)capentries);
+    }
+    entries[nentries++] = (Entry){(uint8_t)kind, key, set};
+}
+static void set_add_file(Set *s, const char *rel, uint8_t cond) {
+    char path[600];
+    snprintf(path, sizeof path, "%s", rel);
+    norm_path(path);
+    const char *bn = base_name(path);
+    size_t l = strlen(bn);
+    if (l < 4 || strcasecmp(bn + l - 3, ".kf")) return;
+    char stem[200];
+    snprintf(stem, sizeof stem, "%.*s", (int)(l - 3), bn);
+    uint8_t kind = K_NORMAL;
+    if (strstr(stem, "__"))
+        kind = K_CUSTOM;
+    else if (strstr(stem, "_start"))
+        kind = K_START;
+    else if (strstr(stem, "_stop"))
+        kind = K_STOP;
+    else if (strstr(stem, "_ammo_swap"))
+        kind = K_AMMO_SWAP;
+    else if (strstr(stem, "_partial"))
+        kind = K_PARTIAL;
+    else if (l > 12 && !strcmp(stem + strlen(stem) - 9, "_additive"))
+        kind = K_ADDITIVE;
+    if (strstr(stem, "_order_")) s->ordered = 1;
+    char cut[200];
+    snprintf(cut, sizeof cut, "%s", stem);
+    cut[strcspn(cut, "_ ")] = 0;
+    int g = group_of_stem(cut);
+    if (s->nf == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 16;
+        s->f = realloc(s->f, sizeof *s->f * (size_t)s->cap);
+    }
+    KFile *f = &s->f[s->nf++];
+    f->path = strdup(path);
+    f->group = g;
+    f->cond = cond;
+    f->kind = kind;
+    f->off = 0;
+    for (int i = 0; i < ndisabled_files; i++) {
+        const char *d = disabled_files[i];
+        if (starts_ci(d, "meshes\\")) d += 7;
+        if (!strcasecmp(d, path)) f->off = 1;
+    }
+}
+static int file_cmp(const void *a, const void *b) {
+    return strcmp(((const KFile *)a)->path, ((const KFile *)b)->path);
+}
+// every KF under dir (an absolute host path), rel its path from Data\Meshes; cond: the conditional subfolder it's in
+static void walk(Set *s, const char *dir, const char *rel, uint8_t cond, int depth) {
+    DIR *d = opendir(dir);
+    if (!d || depth > 8) {
+        if (d) closedir(d);
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        char full[1200], r[700];
+        snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+        snprintf(r, sizeof r, "%s\\%s", rel, e->d_name);
+        if (is_dir(full)) {
+            static const char *cn[] = {"", "male", "female", "human", "hurt", "mod1", "mod2", "mod3"};
+            uint8_t c = cond;
+            for (int k = 1; k < 8; k++)
+                if (!strcasecmp(e->d_name, cn[k])) c = (uint8_t)k;   // the innermost one counts (they don't stack)
+            walk(s, full, r, c, depth + 1);
+        } else
+            set_add_file(s, r, cond);
+    }
+    closedir(d);
+}
+// a folder with _male and _1stperson: up to two sets. rel: from Data\Meshes. Returns how many sets it made.
+static int load_folder(const char *rel, int cls, int prio, int out[2]) {
+    int n = 0;
+    for (int fp = 0; fp < 2; fp++) {
+        char r[700], host[1200];
+        snprintf(r, sizeof r, "Data\\Meshes\\%s\\%s", rel, fp ? "_1stperson" : "_male");
+        if (!find_ci(r, host, sizeof host) || !is_dir(host)) continue;
+        char src[400];
+        snprintf(src, sizeof src, "%s", rel);
+        int si = new_set(src, fp, cls);
+        Set *s = &sets[si];
+        s->prio = prio;
+        char mr[700];
+        snprintf(mr, sizeof mr, "%s\\%s", rel, fp ? "_1stperson" : "_male");
+        walk(s, host, mr, C_NONE, 0);
+        if (!s->nf) {
+            nsets--;
+            continue;
+        }
+        qsort(s->f, (size_t)s->nf, sizeof *s->f, file_cmp);
+        out[n++] = si;
+    }
+    return n;
+}
+
+// ---- a small JSON reader (AnimGroupOverride\*.json, kNVSE_overrides.json) ----
+typedef struct J {
+    int t;   // 0 null, 1 bool, 2 number, 3 string, 4 array, 5 object
+    double n;
+    char *s;
+    struct J *kid;   // array items / object values
+    char **keys;
+    int nkid;
+} J;
+static void jskip(const char **p) {
+    while (**p && isspace((unsigned char)**p))
+        (*p)++;
+}
+static char *jstr(const char **p) {
+    char *o = malloc(strlen(*p) + 1), *w = o;
+    (*p)++;
+    while (**p && **p != '"') {
+        if (**p == '\\' && (*p)[1]) {
+            (*p)++;
+            char c = **p;
+            *w++ = c == 'n' ? '\n' : c == 't' ? '\t' : c == 'r' ? '\r' : c;
+        } else
+            *w++ = **p;
+        (*p)++;
+    }
+    if (**p) (*p)++;
+    *w = 0;
+    return o;
+}
+static int jparse(const char **p, J *o, int depth) {
+    memset(o, 0, sizeof *o);
+    jskip(p);
+    if (depth > 32) return 0;
+    if (**p == '"') {
+        o->t = 3;
+        o->s = jstr(p);
+        return 1;
+    }
+    if (**p == '[' || **p == '{') {
+        int obj = **p == '{';
+        o->t = obj ? 5 : 4;
+        (*p)++;
+        for (;;) {
+            jskip(p);
+            if (**p == (obj ? '}' : ']')) {
+                (*p)++;
+                return 1;
+            }
+            char *key = NULL;
+            if (obj) {
+                if (**p != '"') return 0;
+                key = jstr(p);
+                jskip(p);
+                if (**p != ':') {
+                    free(key);
+                    return 0;
+                }
+                (*p)++;
+            }
+            o->kid = realloc(o->kid, sizeof *o->kid * (size_t)(o->nkid + 1));
+            o->keys = realloc(o->keys, sizeof *o->keys * (size_t)(o->nkid + 1));
+            o->keys[o->nkid] = key;
+            if (!jparse(p, &o->kid[o->nkid], depth + 1)) {
+                o->nkid++;
+                return 0;
+            }
+            o->nkid++;
+            jskip(p);
+            if (**p == ',') (*p)++;
+        }
+    }
+    if (!strncmp(*p, "true", 4) || !strncmp(*p, "false", 5)) {
+        o->t = 1;
+        o->n = **p == 't';
+        *p += o->n ? 4 : 5;
+        return 1;
+    }
+    if (!strncmp(*p, "null", 4)) {
+        *p += 4;
+        return 1;
+    }
+    char *e;
+    o->n = strtod(*p, &e);
+    if (e == *p) return 0;
+    o->t = 2;
+    *p = e;
+    return 1;
+}
+static void jfree(J *o) {
+    for (int i = 0; i < o->nkid; i++) {
+        jfree(&o->kid[i]);
+        free(o->keys[i]);
+    }
+    free(o->kid);
+    free(o->keys);
+    free(o->s);
+}
+static J *jget(J *o, const char *k) {
+    if (!o || o->t != 5) return NULL;
+    for (int i = 0; i < o->nkid; i++)
+        if (o->keys[i] && !strcasecmp(o->keys[i], k)) return &o->kid[i];
+    return NULL;
+}
+static char *read_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)n + 1);
+    n = (long)fread(b, 1, (size_t)n, f);
+    b[n] = 0;
+    fclose(f);
+    return b;
+}
+
+// a JSON condition: "expr" or several lines (%r) that call SetFunctionValue themselves
+static uint32_t compile_condition(const char *text, const char *where) {
+    char body[2048], src[2600];
+    size_t o = 0;
+    for (const char *p = text; *p && o < sizeof body - 2; p++) {
+        if (p[0] == '%' && (p[1] == 'r' || p[1] == 'R')) {
+            body[o++] = '\n';
+            p++;
+        } else if (p[0] == '%' && (p[1] == 'q' || p[1] == 'Q')) {
+            body[o++] = '"';
+            p++;
+        } else
+            body[o++] = *p;
+    }
+    body[o] = 0;
+    if (strchr(body, '\n'))
+        snprintf(src, sizeof src, "scn kNVSECondition\nBegin Function {}\n%s\nEnd\n", body);
+    else
+        snprintf(src, sizeof src, "scn kNVSECondition\nBegin Function {}\nSetFunctionValue (%s)\nEnd\n", body);
+    uint32_t s = fme_script_from_source(src);
+    if (!s) fx->log("kNVSE: the condition of %s didn't compile: %s", where, text);
+    return s;
+}
+static uint32_t form_in_mod(int mod, const char *hex) {
+    char *e;
+    unsigned long v = strtoul(hex, &e, 16);
+    if (e == hex || *e) return 0;
+    return ((uint32_t)mod << 24) | ((uint32_t)v & 0xffffffu);
+}
+static void target_sets(int kind, uint32_t key, const int *si, int n) {
+    for (int i = 0; i < n; i++)
+        add_entry(kind, key, si[i]);
+}
+// a form, or a form list's forms (nested lists too)
+static void target_form(uint32_t id, const int *si, int n, int depth) {
+    uint32_t f = fx->lookup_form(id);
+    if (f && FORM_TYPE(f) == 0x55 && depth < 8) {
+        for (uint32_t node = f + 0x18; node; node = rds32(node + 4)) {
+            uint32_t m = rds32(node);
+            if (m) target_form(FORM_ID(m), si, n, depth + 1);
+        }
+        return;
+    }
+    target_sets(T_FORM, id, si, n);
+}
+static int json_file_cmp(const void *a, const void *b) {
+    return strcasecmp(*(char *const *)a, *(char *const *)b);
+}
+static void load_json(const char *host, const char *name, int file_rank) {
+    char *text = read_file(host);
+    if (!text) return;
+    const char *p = text;
+    J root;
+    if (!jparse(&p, &root, 0) || root.t != 4) {
+        fx->log("kNVSE: %s isn't a JSON array of entries", name);
+        jfree(&root);
+        free(text);
+        return;
+    }
+    for (int i = 0; i < root.nkid; i++) {
+        J *e = &root.kid[i], *folder = jget(e, "folder"), *mod = jget(e, "mod"), *form = jget(e, "form"),
+          *cond = jget(e, "condition"), *poll = jget(e, "pollCondition"), *prio = jget(e, "priority"),
+          *mb = jget(e, "matchBaseAnimGroup");
+        if (!folder || folder->t != 3) continue;
+        int mi = -1;
+        if (mod && mod->t == 3) {
+            mi = mod_index(mod->s);
+            if (mi < 0) continue;   // its plugin isn't loaded
+        }
+        char rel[600];
+        snprintf(rel, sizeof rel, "AnimGroupOverride\\%s", folder->s);
+        int si[2], n = load_folder(rel, 2, prio && prio->t == 2 ? (int)prio->n : 0, si);
+        if (!n) {
+            fx->log("kNVSE: %s: folder %s has no _male or _1stperson KF files", name, folder->s);
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            Set *s = &sets[si[k]];
+            s->seq = file_rank * 10000 + i;   // ties: the JSON file's name, then the entry's place
+            s->poll = poll && poll->t == 1 && poll->n;
+            s->match_base = mb && mb->t == 1 && mb->n;
+            if (cond && cond->t == 3 && cond->s[0]) {
+                s->cond_text = strdup(cond->s);
+                char where[300];
+                snprintf(where, sizeof where, "%s entry %d", name, i + 1);
+                s->cond_script = compile_condition(cond->s, where);
+                if (!s->cond_script) s->enabled = 0;
+            }
+        }
+        if (mi >= 0 && form) {
+            J *list = form;
+            int nf = form->t == 4 ? form->nkid : 1, bad = 0;
+            for (int k = 0; k < nf; k++) {
+                J *one = form->t == 4 ? &list->kid[k] : form;
+                if (one->t != 3 || !form_in_mod(mi, one->s)) bad = 1;
+            }
+            if (bad) {   // a form id that isn't hex drops the whole entry
+                fx->log("kNVSE: %s entry %d: a form id isn't hexadecimal; entry skipped", name, i + 1);
+                for (int k = 0; k < n; k++)
+                    sets[si[k]].enabled = 0;
+                continue;
+            }
+            for (int k = 0; k < nf; k++) {
+                J *one = form->t == 4 ? &list->kid[k] : form;
+                uint32_t id = form_in_mod(mi, one->s);
+                if (fx->lookup_form(id))
+                    target_form(id, si, n, 0);
+                else
+                    fx->log("kNVSE: %s entry %d: %s isn't a form of %s", name, i + 1, one->s, mod->s);
+            }
+        } else
+            target_sets(T_ALL, 0, si, n);
+    }
+    jfree(&root);
+    free(text);
+}
+static void load_prefs(void) {
+    char host[1200];
+    if (!find_ci("Data/NVSE/Plugins/kNVSE_overrides.json", host, sizeof host)) return;
+    char *text = read_file(host);
+    if (!text) return;
+    const char *p = text;
+    J root;
+    if (jparse(&p, &root, 0) && root.t == 5) {
+        J *d = jget(&root, "disabled"), *df = jget(&root, "disabledFiles");
+        for (int i = 0; d && d->t == 4 && i < d->nkid; i++)
+            if (d->kid[i].t == 3) {
+                disabled_src = realloc(disabled_src, sizeof(char *) * (size_t)(ndisabled_src + 1));
+                char *s = strdup(d->kid[i].s);
+                norm_path(s);
+                if (!starts_ci(s, "animgroupoverride\\")) {
+                    char *w = malloc(strlen(s) + 20);
+                    sprintf(w, "animgroupoverride\\%s", s);
+                    free(s);
+                    s = w;
+                }
+                disabled_src[ndisabled_src++] = s;
+            }
+        for (int i = 0; df && df->t == 4 && i < df->nkid; i++)
+            if (df->kid[i].t == 3) {
+                disabled_files = realloc(disabled_files, sizeof(char *) * (size_t)(ndisabled_files + 1));
+                char *s = strdup(df->kid[i].s);
+                norm_path(s);
+                disabled_files[ndisabled_files++] = s;
+            }
+    }
+    jfree(&root);
+    free(text);
+}
+// the whole AnimGroupOverride folder: plugin folders, form id folders in them, and the JSON files
+static void scan(void) {
+    groups_init();
+    load_prefs();
+    char root[1200];
+    if (!find_ci("Data/Meshes/AnimGroupOverride", root, sizeof root)) {
+        fx->log("kNVSE: no Data\\Meshes\\AnimGroupOverride folder");
+        return;
+    }
+    DIR *d = opendir(root);
+    if (!d) return;
+    char *names[4096];
+    int nn = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && nn < 4096)
+        if (e->d_name[0] != '.') names[nn++] = strdup(e->d_name);
+    closedir(d);
+    qsort(names, (size_t)nn, sizeof *names, json_file_cmp);   // alphabetical: later names win
+    int files = 0, jsons = 0;
+    for (int i = 0; i < nn; i++) {
+        char full[1300];
+        snprintf(full, sizeof full, "%s/%s", root, names[i]);
+        size_t l = strlen(names[i]);
+        if (!is_dir(full)) {
+            if (l > 5 && !strcasecmp(names[i] + l - 5, ".json")) {
+                load_json(full, names[i], ++jsons);
+            }
+            continue;
+        }
+        int mi = mod_index(names[i]);
+        if (mi < 0) continue;   // a plugin folder whose plugin isn't loaded (or a JSON entry's folder)
+        char rel[600];
+        snprintf(rel, sizeof rel, "AnimGroupOverride\\%s", names[i]);
+        int si[2], n = load_folder(rel, 1, 0, si);
+        target_sets(T_MOD, (uint32_t)mi, si, n);
+        DIR *sub = opendir(full);
+        struct dirent *f;
+        while (sub && (f = readdir(sub))) {
+            if (f->d_name[0] == '.' || f->d_name[0] == '_') continue;
+            char fullsub[1500];
+            snprintf(fullsub, sizeof fullsub, "%s/%s", full, f->d_name);
+            if (!is_dir(fullsub)) continue;
+            uint32_t id = form_in_mod(mi, f->d_name);
+            if (!id) {
+                fx->log("kNVSE: AnimGroupOverride\\%s\\%s isn't a form id folder; skipped", names[i], f->d_name);
+                continue;
+            }
+            if (!fx->lookup_form(id)) {
+                fx->log("kNVSE: AnimGroupOverride\\%s\\%s: no such form in %s", names[i], f->d_name, names[i]);
+                continue;
+            }
+            char r2[800];
+            snprintf(r2, sizeof r2, "%s\\%s", rel, f->d_name);
+            int s2[2], n2 = load_folder(r2, 1, 0, s2);
+            target_form(id, s2, n2, 0);
+        }
+        if (sub) closedir(sub);
+    }
+    for (int i = 0; i < nsets; i++)
+        files += sets[i].nf;
+    for (int i = 0; i < nn; i++)
+        free(names[i]);
+    fx->log("kNVSE: %d override sets, %d KF files, %d JSON files, %d targets", nsets, files, jsons, nentries);
+}
+static void ensure_scanned(void) {
+    if (scanned || mod_count() <= 0) return;
+    pthread_mutex_lock(&reg_lock);
+    if (!scanned) {
+        scanned = 1;
+        scan();
+    }
+    pthread_mutex_unlock(&reg_lock);
+}
+
+// ---- choosing ----
+typedef struct {
+    uint32_t ad;
+    int set, group;
+    uint16_t counter, last;
+} Pick;
+#define NPICKS 4096
+static Pick picks[NPICKS];
+static Pick *pick_slot(uint32_t ad, int set, int group) {
+    uint32_t h = (ad * 2654435761u) ^ ((uint32_t)set * 40503u) ^ ((uint32_t)group * 97u);
+    for (int i = 0; i < 64; i++) {
+        Pick *p = &picks[(h + (uint32_t)i) % NPICKS];
+        if (p->ad == ad && p->set == set && p->group == group) return p;
+        if (!p->ad) {
+            *p = (Pick){ad, set, group, 0, 0};
+            return p;
+        }
+    }
+    Pick *p = &picks[h % NPICKS];
+    *p = (Pick){ad, set, group, 0, 0};
+    return p;
+}
+static int cond_ok(uint8_t c, uint32_t actor, uint8_t modflags) {
+    switch (c) {
+    case C_NONE: return 1;
+    case C_MALE: return !is_female(actor);
+    case C_FEMALE: return is_female(actor);
+    case C_HUMAN: return is_human(actor);
+    case C_HURT: return legs_hurt(actor);
+    case C_MOD1: return (modflags & 1) != 0;
+    case C_MOD2: return (modflags & 2) != 0;
+    case C_MOD3: return (modflags & 4) != 0;
+    }
+    return 0;
+}
+// condition results kept per (set, actor): conditions are scripts and run on the main thread only; the animation
+// update runs on others too, which use the last answer and ask the main thread for a fresh one
+typedef struct {
+    int set;
+    uint32_t actor;
+    int8_t val;
+    uint8_t want;
+} CondCache;
+#define NCOND 2048
+static CondCache conds[NCOND];
+static pthread_t main_thread;
+static int main_known;
+static int is_main(void) {
+    return main_known && pthread_equal(pthread_self(), main_thread);
+}
+static int run_condition(int si, uint32_t actor) {
+    Set *s = &sets[si];
+    if (s->cond_form) return fme_call_script_vals(0, s->cond_form, actor, NULL, 0) != 0;
+    if (s->cond_script) return fme_call_script_vals(s->cond_script, 0, actor, NULL, 0) != 0;
+    return 1;
+}
+static int set_condition(int si, uint32_t actor) {
+    Set *s = &sets[si];
+    if (!s->cond_form && !s->cond_script) return 1;
+    uint32_t h = ((uint32_t)si * 2654435761u ^ actor) % NCOND;
+    CondCache *cc = NULL;
+    for (int i = 0; i < 16; i++) {
+        CondCache *c = &conds[(h + (uint32_t)i) % NCOND];
+        if ((c->actor == actor && c->set == si) || !c->actor) {
+            cc = c;
+            break;
+        }
+    }
+    if (!cc) cc = &conds[h];
+    if (cc->actor != actor || cc->set != si) *cc = (CondCache){si, actor, -1, 0};
+    if (is_main()) {
+        cc->val = (int8_t)run_condition(si, actor);
+        cc->want = 0;
+        return cc->val;
+    }
+    cc->want = 1;
+    return cc->val > 0;
+}
+// the file to play from a set for this group, or NULL
+static const KFile *from_set(int si, uint32_t ad, uint32_t actor, int group, const char *vanilla_file, int fp) {
+    Set *s = &sets[si];
+    if (!s->enabled || s->fp != fp || !s->nf) return NULL;
+    uint8_t mf = weapon_mod_flags(actor);
+    int cand[256], nc = 0, cond_hit = 0;
+    for (int pass = 0; pass < 2 && !nc; pass++)   // conditional subfolders first, then the set's own files
+        for (int i = 0; i < s->nf && nc < 256; i++) {
+            const KFile *f = &s->f[i];
+            if (f->off || f->kind != K_NORMAL) continue;
+            if (pass == 0 ? f->cond == C_NONE : f->cond != C_NONE) continue;
+            int match;
+            if (f->group < 0)
+                match = vanilla_file && !strcasecmp(base_name(f->path), vanilla_file);
+            else
+                match = f->group == group || (s->match_base && (f->group & 0xff) == (group & 0xff));
+            if (!match) continue;
+            if (pass == 0 && !cond_ok(f->cond, actor, mf)) continue;
+            if (pass == 0) cond_hit = 1;
+            cand[nc++] = i;
+        }
+    (void)cond_hit;
+    if (!nc) return NULL;
+    if (!set_condition(si, actor)) return NULL;
+    int pick;
+    Pick *p = pick_slot(ad, si, group);
+    int pair;
+    if (s->ordered) {
+        pick = p->counter % nc;
+        p->counter++;
+    } else if (is_up_down((unsigned)group & 0xff, &pair)) {   // Up / Down: the same index as their aim or attack
+        Pick *b = pick_slot(ad, si, (group & ~0xff) | pair);
+        pick = b->last < nc ? b->last : rand() % nc;
+    } else
+        pick = rand() % nc;
+    p->last = (uint16_t)pick;
+    return &s->f[cand[pick]];
+}
+static int rank_cmp(const void *a, const void *b) {
+    const Set *x = &sets[*(const int *)a], *y = &sets[*(const int *)b];
+    if (x->cls != y->cls) return y->cls - x->cls;
+    if (x->prio != y->prio) return y->prio - x->prio;
+    return y->seq - x->seq;   // later registrations, later names and later entries first
+}
+// the override for this actor and group: forms (reference, weapon, base, race), their plugins, then everyone
+typedef struct {
+    char path[600];
+    int set, poll;
+} Choice;
+static int choose(uint32_t ad, int group, const char *vanilla_file, Choice *out) {
+    uint32_t actor = AD_ACTOR(ad);
+    if (!is_actor(actor) || !nentries) return 0;
+    int fp = ad_is_1st(ad);
+    uint32_t forms[4] = {FORM_ID(actor), 0, 0, 0};
+    uint32_t w = weapon_of(actor), b = base_of(actor), r = race_of(actor);
+    forms[1] = w ? FORM_ID(w) : 0;
+    forms[2] = b ? FORM_ID(b) : 0;
+    forms[3] = r ? FORM_ID(r) : 0;
+    for (int level = 0; level < 3; level++) {
+        for (int k = 0; k < (level == 2 ? 1 : 4); k++) {
+            if (level < 2 && !forms[k]) continue;
+            int list[512], n = 0;
+            for (int i = 0; i < nentries && n < 512; i++) {
+                const Entry *e = &entries[i];
+                if ((level == 0 && e->kind == T_FORM && e->key == forms[k]) ||
+                    (level == 1 && e->kind == T_MOD && e->key == forms[k] >> 24) || (level == 2 && e->kind == T_ALL))
+                    list[n++] = e->set;
+            }
+            if (!n) continue;
+            qsort(list, (size_t)n, sizeof *list, rank_cmp);
+            for (int i = 0; i < n; i++) {
+                const KFile *f = from_set(list[i], ad, actor, group, vanilla_file, fp);
+                if (f) {
+                    snprintf(out->path, sizeof out->path, "%s", f->path);
+                    out->set = list[i];
+                    out->poll = sets[list[i]].poll;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// ---- KF files on actors ----
+typedef struct {
+    char *path;
+    uint32_t kf;
+} KFCache;
+static KFCache *kfs;
+static int nkfs, capkfs;
+static pthread_mutex_t kf_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t kf_seq(uint32_t kf) {   // KFModel: path +0, its sequence +4, its TESAnimGroup +8
+    uint32_t s = kf ? rds32(kf + 4) : 0;
+    return s >= 0x10000 && rds32(s) >= 0x00fd0000u && rds32(s) < 0x01200000u ? s : 0;
+}
+static uint32_t load_kf(const char *path) {
+    pthread_mutex_lock(&kf_lock);
+    for (int i = 0; i < nkfs; i++)
+        if (!strcmp(kfs[i].path, path)) {
+            uint32_t k = kfs[i].kf;
+            pthread_mutex_unlock(&kf_lock);
+            return k;
+        }
+    pthread_mutex_unlock(&kf_lock);
+    uint32_t ml = rds32(FNV_MODEL_LOADER);
+    if (!ml) return 0;
+    uint32_t gpath = gstrdup(path), kf = fx->call_this(FNV_LOAD_KF, ml, 1, &gpath);
+    gfree(gpath);
+    if (kf && !kf_seq(kf)) kf = 0;   // no sequence in it
+    if (!kf) {
+        static int w;
+        if (w++ < 50) fx->log("kNVSE: can't load %s", path);
+    }
+    pthread_mutex_lock(&kf_lock);
+    if (nkfs == capkfs) {
+        capkfs = capkfs ? capkfs * 2 : 64;
+        kfs = realloc(kfs, sizeof *kfs * (size_t)capkfs);
+    }
+    kfs[nkfs++] = (KFCache){strdup(path), kf};
+    pthread_mutex_unlock(&kf_lock);
+    return kf;
+}
+static uint32_t mgr_find(uint32_t mgr, uint32_t name_ptr) {
+    if (!mgr || !name_ptr) return 0;
+    uint32_t slot = gmalloc(4);
+    wrs32(slot, name_ptr);
+    uint32_t s = fx->call_this(FNV_MGR_LOOKUP, mgr, 1, &slot);
+    gfree(slot);
+    return s;
+}
+// the group map's entry (key, its data) found by hand: NiTPointerMap {vtable, buckets count +4, buckets +8}, an entry
+// {next, key, data}
+static uint32_t map_entry(uint32_t map, uint32_t key) {
+    uint32_t nb = map ? rds32(map + 4) : 0, b = map ? rds32(map + 8) : 0;
+    if (!nb || !b) return 0;
+    for (uint32_t e = rds32(b + 4u * (key % nb)); e; e = rds32(e))
+        if (rds32(e + 4) == key) return e;
+    return 0;
+}
+// the actor's own copy of a KF's sequence, attached to its animation data the first time
+static uint32_t actor_sequence(uint32_t ad, const char *path) {
+    uint32_t kf = load_kf(path);
+    if (!kf || !ad) return 0;
+    uint32_t kseq = kf_seq(kf), name = rds32(kseq + 8), mgr = AD_MGR(ad);
+    static int tr = -1;
+    if (tr < 0) tr = getenv("FME_TRACE_KNVSE") != NULL;
+    if (tr) fx->log("kNVSE: attach %s: kf %08X seq %08X name %08X mgr %08X map %08X", path, kf, kseq, name, mgr, AD_MAP(ad));
+    uint32_t s = mgr_find(mgr, name);
+    if (s) return s;
+    uint32_t map = AD_MAP(ad), key = KF_GROUP(kf), e = map_entry(map, key), old = e ? rds32(e + 8) : 0;
+    uint32_t a[2] = {kf, 1};
+    if (tr) fx->log("kNVSE:   group %04X entry %08X old %08X; loading", key, e, old);
+    fx->call_this(FNV_ANIM_LOAD, ad, 2, a);
+    s = mgr_find(AD_MGR(ad), name);
+    if (tr) fx->log("kNVSE:   attached: %08X", s);
+    if (s && old) {   // the game's own choice for this group stays as it was
+        uint32_t e2 = map_entry(map, key), now = e2 ? rds32(e2 + 8) : 0;
+        if (now != old && e2)
+            wrs32(e2 + 8, old);
+        else if (now == old && !fx->call_this(rds32(rds32(old) + 0xc), old, 0, NULL))   // a multiple: take ours out
+        {
+            uint32_t ra[2] = {s, 0};
+            fx->call_this(rds32(rds32(old) + 8), old, 2, ra);
+        }
+    }
+    if (!s) {
+        static int w;
+        if (w++ < 50) fx->log("kNVSE: %s didn't attach to %08X's animations", path, FORM_ID(AD_ACTOR(ad)));
+    }
+    return s;
+}
+
+// ---- text keys: Script:, scriptLine:, SoundPath: (fired as the sequence's time passes them) ----
+typedef struct {
+    float t;
+    uint8_t type;   // 1 Script:, 2 scriptLine:, 3 SoundPath:
+    char *arg;
+    uint32_t script;
+} TKey;
+typedef struct {
+    char *name;   // sequence name (KF path)
+    TKey *k;
+    int n;
+    int has;
+    int extra_n;   // added by AddAnimTextKey (kept here, the KF's own data isn't changed)
+    float *extra_t;
+    char **extra_s;
+} KeyInfo;
+static KeyInfo *keyinfo;
+static int nkeyinfo, capkeyinfo;
+static void key_add(KeyInfo *ki, float t, const char *text) {
+    while (*text == ' ')
+        text++;
+    int type = 0;
+    const char *arg = NULL;
+    if (!strncasecmp(text, "Script:", 7))
+        type = 1, arg = text + 7;
+    else if (!strncasecmp(text, "scriptLine:", 11))
+        type = 2, arg = text + 11;
+    else if (!strncasecmp(text, "SoundPath:", 10))
+        type = 3, arg = text + 10;
+    if (!type) return;
+    while (*arg == ' ')
+        arg++;
+    ki->k = realloc(ki->k, sizeof *ki->k * (size_t)(ki->n + 1));
+    ki->k[ki->n++] = (TKey){t, (uint8_t)type, strdup(arg), 0};
+    ki->has = 1;
+}
+// NiTextKeyExtraData: the keys {time, text} as {count +0xc, array +0x10}
+static int seq_keys(uint32_t seq, float *t, const char **s, int max) {
+    uint32_t tk = rds32(seq + 0x20);
+    if (!tk) return 0;
+    uint32_t n = rds32(tk + 0xc), arr = rds32(tk + 0x10);
+    if (!arr || n > 4096) return 0;
+    int k = 0;
+    for (uint32_t i = 0; i < n && k < max; i++, k++) {
+        t[k] = rdsf(arr + 8 * i);
+        s[k] = gp(rds32(arr + 8 * i + 4));
+        if (!s[k]) s[k] = "";
+    }
+    return k;
+}
+static pthread_mutex_t key_lock = PTHREAD_MUTEX_INITIALIZER;
+static KeyInfo *keys_named(const char *name, int make) {
+    for (int i = 0; i < nkeyinfo; i++)
+        if (!strcasecmp(keyinfo[i].name, name)) return &keyinfo[i];
+    if (!make) return NULL;
+    if (nkeyinfo == capkeyinfo) {
+        capkeyinfo = capkeyinfo ? capkeyinfo * 2 : 64;
+        keyinfo = realloc(keyinfo, sizeof *keyinfo * (size_t)capkeyinfo);
+    }
+    KeyInfo *ki = &keyinfo[nkeyinfo++];
+    memset(ki, 0, sizeof *ki);
+    ki->name = strdup(name);
+    ki->has = -1;
+    return ki;
+}
+static KeyInfo *keys_of(uint32_t seq) {
+    const char *name = SEQ_NAME(seq);
+    if (!name) return NULL;
+    KeyInfo *ki = keys_named(name, 1);
+    if (ki->has < 0) {
+        ki->has = 0;
+        float t[512];
+        const char *s[512];
+        int n = seq_keys(seq, t, s, 512);
+        for (int i = 0; i < n; i++)
+            key_add(ki, t[i], s[i]);
+        for (int i = 0; i < ki->extra_n; i++)
+            key_add(ki, ki->extra_t[i], ki->extra_s[i]);
+    }
+    return ki;
+}
+typedef struct {
+    uint32_t actor, ad, seq;
+    float last;
+    int idle_frames, custom;
+} Track;
+#define NTRACK 256
+static Track tracks[NTRACK];
+static int ntracks;
+static void track(uint32_t ad, uint32_t seq, int custom) {
+    if (!seq) return;
+    pthread_mutex_lock(&key_lock);
+    KeyInfo *ki = keys_of(seq);
+    if ((ki && ki->has) || custom) {
+        int i;
+        for (i = 0; i < ntracks; i++)
+            if (tracks[i].seq == seq && tracks[i].ad == ad) break;
+        if (i == ntracks && ntracks < NTRACK) ntracks++;
+        if (i < NTRACK) tracks[i] = (Track){AD_ACTOR(ad), ad, seq, -1.0f, 0, custom};
+    }
+    pthread_mutex_unlock(&key_lock);
+}
+static char this_anim[600];   // ThisAnim while a key's script or a custom group's script runs
+static void play_sound(uint32_t actor, int fp, const char *rel) {
+    char path[700];
+    snprintf(path, sizeof path, "%s", rel);
+    norm_path(path);
+    size_t l = strlen(path);
+    if (l < 4 || (strcasecmp(path + l - 4, ".wav") && strcasecmp(path + l - 4, ".ogg"))) {   // a folder: one of its sounds
+        char dir[800], host[1300];
+        snprintf(dir, sizeof dir, "Data\\Sound\\%s", path);
+        if (!find_ci(dir, host, sizeof host)) return;
+        DIR *d = opendir(host);
+        if (!d) return;
+        char *pick[256];
+        int n = 0;
+        struct dirent *e;
+        while ((e = readdir(d)) && n < 256) {
+            size_t k = strlen(e->d_name);
+            if (k > 4 && (!strcasecmp(e->d_name + k - 4, ".wav") || !strcasecmp(e->d_name + k - 4, ".ogg")))
+                pick[n++] = strdup(e->d_name);
+        }
+        closedir(d);
+        if (!n) return;
+        int i = rand() % n;
+        char sub[900];
+        snprintf(sub, sizeof sub, "%s\\%s", path, pick[i]);
+        snprintf(path, sizeof path, "%s", sub);
+        for (int k = 0; k < n; k++)
+            free(pick[k]);
+    }
+    char full[800];
+    snprintf(full, sizeof full, "Data\\Sound\\%s", path);
+    uint32_t h = gcalloc(1, 12), gpath = gstrdup(full);
+    uint32_t a[4] = {h, gpath, fp ? 0x101u : 0x102u, 0};
+    fx->call_this(FNV_SOUND_BY_PATH, FNV_AUDIO, 4, a);
+    if (rds32(h) && rds32(h) != 0xffffffffu) {
+        if (!fp) {
+            uint32_t rs = rds32(actor + 0x64), node = rs ? rds32(rs + 0x14) : 0;
+            if (node) fx->call_this(FNV_SOUND_FOLLOW, h, 1, &node);
+        }
+        uint32_t one = 1;
+        fx->call_this(FNV_SOUND_PLAY, h, 1, &one);
+    }
+    gfree(gpath);
+    gfree(h);
+}
+static void fire_key(TKey *k, uint32_t actor, int fp, const char *anim) {
+    snprintf(this_anim, sizeof this_anim, "%s", anim);
+    if (k->type == 1) {
+        uint32_t fme_edid_find(const char *);   // fme_script.c: an editor id's form id
+        uint32_t id = fme_edid_find(k->arg), f = id ? fx->lookup_form(id) : 0;
+        if (f && FORM_TYPE(f) == 0x11)
+            fme_call_script_vals(0, id, actor, NULL, 0);
+        else {
+            static int w;
+            if (w++ < 20) fx->log("kNVSE: text key Script: %s in %s: no such script", k->arg, anim);
+        }
+    } else if (k->type == 2) {
+        if (!k->script) {
+            char where[700];
+            snprintf(where, sizeof where, "a scriptLine: key in %s", anim);
+            char src[1200];
+            snprintf(src, sizeof src, "%s%%rSetFunctionValue 1", k->arg);   // several lines make a body
+            k->script = compile_condition(src, where);
+            if (!k->script) k->script = 1;
+        }
+        if (k->script > 1) fme_call_script_vals(k->script, 0, actor, NULL, 0);
+    } else if (k->type == 3)
+        play_sound(actor, fp, k->arg);
+    this_anim[0] = 0;
+}
+// custom animation groups (RegisterCustomAnimGroup): a script run each frame while an animation from a folder holding
+// "<group>__<name>.kf" plays, and another when it stops
+typedef struct {
+    char name[64];
+    uint32_t script, cleanup;
+} Custom;
+static Custom customs[64];
+static int ncustoms;
+static int custom_for(const char *path) {
+    const char *bn = base_name(path), *u = strstr(bn, "__");
+    if (!u) return -1;
+    char nm[64];
+    snprintf(nm, sizeof nm, "%s", u + 2);
+    char *dot = strrchr(nm, '.');
+    if (dot) *dot = 0;
+    for (int i = 0; i < ncustoms; i++)
+        if (!strcasecmp(customs[i].name, nm)) return i;
+    return -1;
+}
+static void run_custom(int ci, int cleanup, uint32_t actor, const char *anim, int fp) {
+    uint32_t s = cleanup ? customs[ci].cleanup : customs[ci].script;
+    if (!s) return;
+    Val a[2];
+    a[0].type = V_STR;
+    a[0].s = (char *)anim;
+    a[1].type = V_NUM;
+    a[1].n = fp;
+    snprintf(this_anim, sizeof this_anim, "%s", anim);
+    fme_call_script_vals(0, s, actor, a, 2);
+    this_anim[0] = 0;
+}
+static void keys_frame(void) {
+    pthread_mutex_lock(&key_lock);
+    Track now[NTRACK];
+    int n = ntracks;
+    memcpy(now, tracks, sizeof(Track) * (size_t)n);
+    pthread_mutex_unlock(&key_lock);
+    for (int i = 0; i < n; i++) {
+        Track *t = &now[i];
+        int state = (int)rds32(t->seq + 0x44);
+        const char *name = SEQ_NAME(t->seq);
+        if (!name || state == 0 || AD_MGR(t->ad) != rds32(t->seq + 0x40) || state == 3) {
+            t->idle_frames++;
+            if (t->custom && t->idle_frames == 1) {
+                int ci = custom_for(name ? name : "");
+                if (ci >= 0) run_custom(ci, 1, t->actor, name, ad_is_1st(t->ad));
+            }
+            continue;
+        }
+        t->idle_frames = 0;
+        float cur = rdsf(t->seq + 0x3c), prev = t->last;
+        int fp = ad_is_1st(t->ad);
+        if (t->custom) {
+            int ci = custom_for(name);
+            if (ci >= 0) run_custom(ci, 0, t->actor, name, fp);
+        }
+        // a player's keys play from the view that is seen (kNVSE: the hidden view's only when the seen one has none)
+        if (t->actor == player() && fp != player_in_1st()) {
+            t->last = cur;
+            continue;
+        }
+        pthread_mutex_lock(&key_lock);
+        KeyInfo *ki = keys_named(name, 0);
+        int nk = ki ? ki->n : 0;
+        TKey *k = ki ? ki->k : NULL;
+        pthread_mutex_unlock(&key_lock);
+        float begin = rdsf(t->seq + 0x2c), end = rdsf(t->seq + 0x30);
+        for (int j = 0; j < nk; j++) {
+            float kt = k[j].t;
+            int hit;
+            if (prev < 0)
+                hit = kt <= cur && kt >= begin && cur - kt < 0.1f;   // just started
+            else if (cur >= prev)
+                hit = kt > prev && kt <= cur;
+            else   // looped round
+                hit = (kt > prev && kt <= end) || (kt >= begin && kt <= cur);
+            if (hit) fire_key(&k[j], t->actor, fp, name);
+        }
+        t->last = cur;
+    }
+    pthread_mutex_lock(&key_lock);   // write back times; drop what stopped long ago
+    for (int i = 0; i < n && i < ntracks; i++)
+        if (tracks[i].seq == now[i].seq && tracks[i].ad == now[i].ad) tracks[i] = now[i];
+    int w = 0;
+    for (int i = 0; i < ntracks; i++)
+        if (tracks[i].idle_frames < 120) tracks[w++] = tracks[i];
+    ntracks = w;
+    pthread_mutex_unlock(&key_lock);
+}
+
+// ---- QueueNextAnim: a KF played the next time its exact group plays ----
+typedef struct {
+    uint32_t ad;
+    int group;
+    char path[600];
+} Queued;
+static Queued queued[64];
+static int nqueued;
+
+// ---- pollCondition: groups that play from a polled set ----
+typedef struct {
+    uint32_t ad;
+    int group, set, seqtype;
+    uint32_t seq;
+} Polled;
+static Polled polled[128];
+static int npolled;
+
+// ---- the hook: AnimData::TransitionToSequence(sequence, group, sequence type), ecx the anim data ----
+static int replaying;
+void fme_knvse_transition(CPU *c, uint32_t ad) {
+    if (!fx) fx = fme_api();
+    if (!scanned) ensure_scanned();
+    uint32_t dest = rds32(c->esp), sp = c->esp;
+    int group = rds16(c->esp + 4), seqtype = (int)rds32(c->esp + 8);
+    if (!ad || !is_actor(AD_ACTOR(ad))) return;
+    uint32_t chosen = 0;
+    int set = -1, poll = 0;
+    for (int i = 0; i < nqueued; i++)   // QueueNextAnim
+        if (queued[i].ad == ad && queued[i].group == group) {
+            char p[600];
+            snprintf(p, sizeof p, "%s", queued[i].path);
+            queued[i] = queued[--nqueued];
+            chosen = actor_sequence(ad, p);
+            break;
+        }
+    if (!chosen && nentries) {
+        const char *vf = dest && SEQ_NAME(dest) ? base_name(SEQ_NAME(dest)) : NULL;
+        Choice ch;
+        pthread_mutex_lock(&reg_lock);
+        int found = choose(ad, group, vf, &ch);
+        pthread_mutex_unlock(&reg_lock);
+        if (found) {
+            chosen = actor_sequence(ad, ch.path);
+            set = ch.set;
+            poll = ch.poll;
+        }
+    }
+    c->esp = sp;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("FME_TRACE_KNVSE") != NULL;
+    if (trace) {
+        static int n;
+        if (n++ < 400)
+            fx->log("kNVSE: %08X %s group %04X type %d: %s%s%s", FORM_ID(AD_ACTOR(ad)), ad_is_1st(ad) ? "1st" : "3rd",
+                    group, seqtype, dest && SEQ_NAME(dest) ? SEQ_NAME(dest) : "(none)", chosen ? " -> " : "",
+                    chosen && SEQ_NAME(chosen) ? SEQ_NAME(chosen) : "");
+    }
+    if (chosen) {
+        wrs32(c->esp, chosen);
+        dest = chosen;
+    }
+    if (!replaying) {   // what plays now in a polled group
+        int i;
+        for (i = 0; i < npolled; i++)
+            if (polled[i].ad == ad && polled[i].seqtype == seqtype) break;
+        if (poll && set >= 0) {
+            if (i == npolled && npolled < 128) npolled++;
+            if (i < 128) polled[i] = (Polled){ad, group, set, seqtype, dest};
+        } else if (i < npolled)
+            polled[i] = polled[--npolled];
+    }
+    if (dest) track(ad, dest, dest && custom_for(SEQ_NAME(dest) ? SEQ_NAME(dest) : "") >= 0);
+}
+static int looping_group(int g) {
+    int b = g & 0xff;
+    const char *n = group_names[b];
+    return b == 0 || (b >= 3 && b <= 10) || !strncasecmp(n, "Turn", 4) || !strncasecmp(n, "Aim", 3) ||
+           !strcasecmp(n, "BlockIdle") || strstr(n, "Loop") != NULL || !strcasecmp(n, "HandGrip1") ||
+           !strncasecmp(n, "HandGrip", 8);
+}
+static void poll_frame(void) {
+    for (int i = 0; i < npolled; i++) {
+        Polled p = polled[i];
+        if (!looping_group(p.group) || rds32(p.ad + 0xe0 + 4u * (uint32_t)p.seqtype) != p.seq) continue;
+        Choice ch;
+        const char *vf = NULL;
+        pthread_mutex_lock(&reg_lock);
+        int found = choose(p.ad, p.group, vf, &ch);
+        pthread_mutex_unlock(&reg_lock);
+        if (found && ch.set == p.set) continue;
+        replaying = 1;
+        uint32_t a[4] = {(uint32_t)p.group, 1, 0xffffffffu, (uint32_t)p.seqtype};
+        fx->call_this(FNV_ANIM_PLAY_GROUP, p.ad, 4, a);   // the group again: it switches set (or falls back)
+        replaying = 0;
+        polled[i] = polled[--npolled];
+        i--;
+    }
+    for (int i = 0; i < NCOND; i++)   // conditions the animation threads asked for
+        if (conds[i].want && conds[i].actor) {
+            conds[i].val = (int8_t)run_condition(conds[i].set, conds[i].actor);
+            conds[i].want = 0;
+        }
+}
+
+// ---- kNVSE's events: movement flags (ActorMover::GetMovementFlags, virtual 8) ----
+static const struct {
+    const char *on, *off;
+    uint32_t bit;
+} move_events[] = {
+    {"kNVSE:OnSneak", "kNVSE:OnSneakEnd", 0x400},           {"kNVSE:OnWalk", "kNVSE:OnWalkEnd", 0x100},
+    {"kNVSE:OnSwim", "kNVSE:OnSwimEnd", 0x800},             {"kNVSE:OnRun", "kNVSE:OnRunEnd", 0x200},
+    {"kNVSE:OnJump", "kNVSE:OnJumpEnd", 0x1000},            {"kNVSE:OnFall", "kNVSE:OnFallEnd", 0x4000},
+    {"kNVSE:OnFly", "kNVSE:OnFlyEnd", 0x2000},              {"kNVSE:OnSlide", "kNVSE:OnSlideEnd", 0x8000},
+    {"kNVSE:OnMoveForward", "kNVSE:OnMoveForwardEnd", 1},   {"kNVSE:OnMoveBackward", "kNVSE:OnMoveBackwardEnd", 2},
+    {"kNVSE:OnMoveLeft", "kNVSE:OnMoveLeftEnd", 4},         {"kNVSE:OnMoveRight", "kNVSE:OnMoveRightEnd", 8},
+    {"kNVSE:OnTurnLeft", "kNVSE:OnTurnLeftEnd", 0x10},      {"kNVSE:OnTurnRight", "kNVSE:OnTurnRightEnd", 0x20},
+};
+typedef struct {
+    uint32_t actor, flags;
+} MoveState;
+static MoveState moves[512];
+static int nmoves;
+static void move_one(uint32_t actor) {
+    uint32_t mover = rds32(actor + 0x190);
+    if (!mover) return;
+    uint32_t f = fx->call_this(rds32(rds32(mover) + 4u * 8u), mover, 0, NULL) & 0xffff;
+    int i;
+    for (i = 0; i < nmoves; i++)
+        if (moves[i].actor == actor) break;
+    if (i == nmoves) {
+        if (nmoves == 512) return;
+        moves[nmoves++] = (MoveState){actor, f};
+        return;
+    }
+    uint32_t was = moves[i].flags;
+    moves[i].flags = f;
+    if (was == f) return;
+    Val a[2] = {{.type = V_NUM, .n = was}, {.type = V_NUM, .n = f}};
+    fme_plugin_event("kNVSE:OnMoveFlagsChange", actor, a, 2);
+    for (size_t k = 0; k < sizeof move_events / sizeof move_events[0]; k++) {
+        uint32_t b = move_events[k].bit;
+        if ((f & b) && !(was & b)) fme_plugin_event(move_events[k].on, actor, NULL, 0);
+        if (!(f & b) && (was & b)) fme_plugin_event(move_events[k].off, actor, NULL, 0);
+    }
+}
+static void moves_frame(void) {
+    uint32_t p = player();
+    if (p) move_one(p);
+    // the actors in high process (ProcessLists: objects at +4, the high range from beginOffsets[0] +0x18 to endOffsets[0] +0x28)
+    uint32_t pl = 0x011e0e80u, arr = rds32(pl + 8), from = rds32(pl + 0x18), to = rds32(pl + 0x28);
+    if (arr && to > from && to - from < 2000)
+        for (uint32_t i = from; i < to; i++) {
+            uint32_t a = rds32(arr + 4 * i);
+            if (a && a != p && is_actor(a)) move_one(a);
+        }
+}
+
+// ---- settings (kNVSE.ini's names and defaults; kept for the session, as SetkNVSESetting does) ----
+typedef struct {
+    const char *name;
+    double v, lo, hi;
+    int is_bool;
+} Setting;
+static Setting settings[] = {
+    {"bBlendSmoothing", 1, 0, 1, 1},
+    {"fBlendSmoothness", 0, 0, 1, 0},
+    {"bFixSpineBlendBug", 1, 0, 1, 1},
+    {"bFixWeaponHandBlend", 1, 0, 1, 1},
+    {"bKeepLeftHandOnWeapon", 1, 0, 1, 1},
+    {"bFixBlendFromPose", 1, 0, 1, 1},
+    {"bFixWeaponParentSwitch", 1, 0, 1, 1},
+    {"bEaseWeaponHolster", 1, 0, 1, 1},
+    {"bFixGaitSwitch", 1, 0, 1, 1},
+    {"bFixMovementMorphKeys", 1, 0, 1, 1},
+    {"bFixOverlappingBlends", 1, 0, 1, 1},
+    {"bFixBlendSamePriority", 1, 0, 1, 1},
+    {"bFixBlendAnimMultipliers", 1, 0, 1, 1},
+    {"bFixAttackISTransition", 1, 0, 1, 1},
+    {"bMovementTransitions", 1, 0, 1, 1},
+    {"bAimTransitions", 1, 0, 1, 1},
+    {"bFixEndKeyTimeShorterThanStopTime", 1, 0, 1, 1},
+    {"bFixWrongAKeyInRespectEndKeyAnim", 1, 0, 1, 1},
+    {"bFixWrongPrnKey", 1, 0, 1, 1},
+    {"bFixWrongAnimName", 1, 0, 1, 1},
+    {"bFixMissingPrnKey", 1, 0, 1, 1},
+    {"bFixShortGaitBlend", 1, 0, 1, 1},
+    {"bFixWeaponStance", 1, 0, 1, 1},
+    {"bFixReloadStartAllowReloadTweak", 1, 0, 1, 1},
+    {"bFixLoopingReloads", 1, 0, 1, 1},
+    {"bFixModReloadAnims", 1, 0, 1, 1},
+    {"bFixNPCLoopingReloads", 1, 0, 1, 1},
+    {"bFixAccumRootBlend", 1, 0, 1, 1},
+    {"bFixRootMotionAfterMovement", 1, 0, 1, 1},
+    {"bFixAimUpDownVariants", 1, 0, 1, 1},
+    {"bFixIdleStrafing", 1, 0, 1, 1},
+    {"bJamAfterShot", 0, 0, 1, 1},
+};
+static char legacy_paths[512] = "B42Inject,B42Interact,B42Loot";
+static Setting *setting_named(const char *n) {
+    for (size_t i = 0; i < sizeof settings / sizeof settings[0]; i++) {
+        const char *full = settings[i].name, *shortn = full + 1;
+        if (!strcasecmp(n, full) || !strcasecmp(n, shortn)) return &settings[i];
+        if (!strncasecmp(shortn, "Fix", 3) && !strcasecmp(n, shortn + 3)) return &settings[i];
+    }
+    return NULL;
+}
+static void settings_load(void) {   // Data\NVSE\Plugins\kNVSE.ini, when the player has one
+    char host[1200];
+    if (!find_ci("Data/NVSE/Plugins/kNVSE.ini", host, sizeof host)) return;
+    FILE *f = fopen(host, "r");
+    if (!f) return;
+    char line[600];
+    while (fgets(line, sizeof line, f)) {
+        char *eq = strchr(line, '=');
+        if (!eq || line[0] == ';' || line[0] == '[') continue;
+        *eq = 0;
+        char *k = line, *v = eq + 1;
+        while (*k == ' ')
+            k++;
+        for (char *e = k + strlen(k); e > k && isspace((unsigned char)e[-1]);)
+            *--e = 0;
+        v[strcspn(v, "\r\n;")] = 0;
+        if (!strcasecmp(k, "sLegacyAnimTimePaths")) {
+            snprintf(legacy_paths, sizeof legacy_paths, "%s", v);
+            continue;
+        }
+        Setting *s = setting_named(k);
+        if (s) s->v = atof(v);
+    }
+    fclose(f);
+}
+
+// ---- commands ----
+#define ARGS(n)                                                                                                        \
+    FMEArg a[n];                                                                                                       \
+    memset(a, 0, sizeof a);                                                                                            \
+    *r = 0;                                                                                                            \
+    if (!fx->extract_args(c, a, n)) return 1
+#define HAS(i) (a[i].type != FME_PARAM_ABSENT)
+static uint8_t mod_of(const FMECall *c) {
+    return c->script ? (uint8_t)(FORM_ID(c->script) >> 24) : 0xff;
+}
+static int opt_int(const FMEArg *a, int def) {
+    return a->type == FME_PARAM_ABSENT ? def : (int)a->u;
+}
+static float opt_float(const FMEArg *a, float def) {
+    return a->type == FME_PARAM_ABSENT ? def : a->f;
+}
+static void arg_path(const FMEArg *a, char *out, size_t n) {
+    snprintf(out, n, "%s", a->s);
+    norm_path(out);
+    if (starts_ci(out, "data\\meshes\\"))
+        memmove(out, out + 12, strlen(out + 12) + 1);
+    else if (starts_ci(out, "meshes\\"))
+        memmove(out, out + 7, strlen(out + 7) + 1);
+}
+static void ret_str(const FMECall *c, double *r, const char *s) {
+    *r = fme_str_new(s, mod_of(c));
+}
+static int is_kf(const char *p) {
+    size_t l = strlen(p);
+    return l > 3 && !strcasecmp(p + l - 3, ".kf");
+}
+// a sequence playing or loaded on the actor, by path
+static uint32_t seq_on(uint32_t ad, const char *path) {
+    uint32_t mgr = ad ? AD_MGR(ad) : 0;
+    if (!mgr) return 0;
+    uint32_t arr = rds32(mgr + 0x38);
+    uint16_t n = rds16(mgr + 0x3e);
+    for (uint32_t i = 0; arr && i < n; i++) {
+        uint32_t s = rds32(arr + 4 * i);
+        const char *nm = s ? SEQ_NAME(s) : NULL;
+        if (nm && !strcasecmp(nm, path)) return s;
+    }
+    return 0;
+}
+// the sequence on the player in the view asked for, or the other view (kNVSE: current view first)
+static uint32_t find_seq(uint32_t actor, const char *path, int fp, uint32_t *ad_out) {
+    uint32_t ad = anim_data(actor, fp), s = seq_on(ad, path);
+    if (!s && actor == player() && fp < 0) {
+        ad = anim_data(actor, !player_in_1st());
+        s = seq_on(ad, path);
+    }
+    if (ad_out) *ad_out = ad;
+    return s;
+}
+// registering overrides from scripts: a single KF or a folder's KF files (directly in it) make one set
+static int script_set(const char *path, int fp, int enable, int poll, uint32_t cond, int match_base, uint32_t script) {
+    char rel[600];
+    snprintf(rel, sizeof rel, "%s", path);
+    norm_path(rel);
+    if (starts_ci(rel, "data\\meshes\\")) memmove(rel, rel + 12, strlen(rel + 12) + 1);
+    if (starts_ci(rel, "meshes\\")) memmove(rel, rel + 7, strlen(rel + 7) + 1);
+    size_t l = strlen(rel);
+    while (l && rel[l - 1] == '\\')
+        rel[--l] = 0;
+    for (int i = 0; i < nsets; i++)   // the same path again: enabled or not, its condition replaced
+        if (sets[i].cls == 3 && sets[i].fp == fp && !strcmp(sets[i].src, rel)) {
+            sets[i].enabled = enable;
+            if (enable) {
+                sets[i].poll = poll;
+                sets[i].cond_form = cond;
+                sets[i].match_base = match_base;
+                sets[i].seq = ++seq_counter;
+            }
+            return i;
+        }
+    if (!enable) {   // the set holding these files is turned off
+        for (int i = 0; i < nsets; i++)
+            for (int k = 0; k < sets[i].nf; k++)
+                if (!strcmp(sets[i].f[k].path, rel) || starts_ci(sets[i].f[k].path, rel)) sets[i].enabled = 0;
+        return -1;
+    }
+    int si = new_set(rel, fp, 3);
+    Set *s = &sets[si];
+    s->poll = poll;
+    s->cond_form = cond;
+    s->match_base = match_base;
+    char host[1300], dr[700];
+    snprintf(dr, sizeof dr, "Data\\Meshes\\%s", rel);
+    if (is_kf(rel))
+        set_add_file(s, rel, C_NONE);
+    else if (find_ci(dr, host, sizeof host)) {
+        DIR *d = opendir(host);
+        struct dirent *e;
+        while (d && (e = readdir(d))) {
+            char r2[900];
+            snprintf(r2, sizeof r2, "%s\\%s", rel, e->d_name);
+            if (is_kf(e->d_name)) set_add_file(s, r2, C_NONE);
+        }
+        if (d) closedir(d);
+    }
+    if (!s->nf) {
+        nsets--;
+        fx->log("kNVSE: %s: no KF files (script %08X)", path, script);
+        return -1;
+    }
+    qsort(s->f, (size_t)s->nf, sizeof *s->f, file_cmp);
+    fx->log("kNVSE: script %08X registered %s (%d files, %s person)", script, rel, s->nf, fp ? "first" : "third");
+    return si;
+}
+static int c_setweaponanimationpath(const FMECall *c, double *r) {
+    ARGS(4);
+    if (!a[0].u) return 1;
+    ensure_scanned();
+    pthread_mutex_lock(&reg_lock);
+    int si = script_set(a[3].s, a[1].u != 0, a[2].u != 0, 0, 0, 0, c->script ? FORM_ID(c->script) : 0);
+    if (si >= 0) target_form(FORM_ID(a[0].u), &si, 1, 0);
+    pthread_mutex_unlock(&reg_lock);
+    *r = si >= 0 || !a[2].u;
+    return 1;
+}
+static int c_setactoranimationpath(const FMECall *c, double *r) {
+    ARGS(6);
+    ensure_scanned();
+    int fp = a[0].u != 0;
+    uint32_t cond = HAS(4) && a[4].u ? FORM_ID(a[4].u) : 0;
+    pthread_mutex_lock(&reg_lock);
+    int si = script_set(a[2].s, fp, a[1].u != 0, opt_int(&a[3], 0), cond, opt_int(&a[5], 0),
+                        c->script ? FORM_ID(c->script) : 0);
+    if (si >= 0) {
+        if (c->this_obj)
+            target_form(FORM_ID(c->this_obj), &si, 1, 0);
+        else if (fp)
+            target_form(0x14, &si, 1, 0);   // first person: the player's
+        else
+            add_entry(T_ALL, 0, si);
+    }
+    pthread_mutex_unlock(&reg_lock);
+    *r = si >= 0 || !a[1].u;
+    return 1;
+}
+static int c_setformanimationpath(const FMECall *c, double *r) {
+    ARGS(7);
+    if (!a[0].u) return 1;
+    ensure_scanned();
+    uint32_t cond = HAS(5) && a[5].u ? FORM_ID(a[5].u) : 0;
+    pthread_mutex_lock(&reg_lock);
+    int si = script_set(a[3].s, a[1].u != 0, a[2].u != 0, opt_int(&a[4], 0), cond, opt_int(&a[6], 0),
+                        c->script ? FORM_ID(c->script) : 0);
+    if (si >= 0) target_form(FORM_ID(a[0].u), &si, 1, 0);
+    pthread_mutex_unlock(&reg_lock);
+    *r = si >= 0 || !a[2].u;
+    return 1;
+}
+static int c_copyanimationstoform(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!a[0].u || !a[1].u) return 1;
+    ensure_scanned();
+    uint32_t from = FORM_ID(a[0].u), to = FORM_ID(a[1].u);
+    pthread_mutex_lock(&reg_lock);
+    int n = nentries, copied = 0;
+    for (int i = 0; i < n; i++)
+        if (entries[i].kind == T_FORM && entries[i].key == from) {
+            add_entry(T_FORM, to, entries[i].set);
+            copied++;
+        }
+    pthread_mutex_unlock(&reg_lock);
+    *r = copied > 0;
+    return 1;
+}
+// kNVSEReset: the folders and JSON files read again; what scripts registered stays
+static int c_knvsereset(const FMECall *c, double *r) {
+    (void)c;
+    *r = 0;
+    pthread_mutex_lock(&reg_lock);
+    int w = 0;
+    int *remap = calloc((size_t)nsets + 1, sizeof(int));
+    for (int i = 0; i < nsets; i++) {
+        if (sets[i].cls == 3) {
+            remap[i] = w;
+            sets[w++] = sets[i];
+        } else {
+            for (int k = 0; k < sets[i].nf; k++)
+                free(sets[i].f[k].path);
+            free(sets[i].f);
+            free(sets[i].cond_text);
+            remap[i] = -1;
+        }
+    }
+    nsets = w;
+    int we = 0;
+    for (int i = 0; i < nentries; i++)
+        if (remap[entries[i].set] >= 0) {
+            entries[we] = entries[i];
+            entries[we++].set = remap[entries[i].set];
+        }
+    nentries = we;
+    free(remap);
+    for (int i = 0; i < ndisabled_src; i++)
+        free(disabled_src[i]);
+    for (int i = 0; i < ndisabled_files; i++)
+        free(disabled_files[i]);
+    ndisabled_src = ndisabled_files = 0;
+    memset(picks, 0, sizeof picks);
+    memset(conds, 0, sizeof conds);
+    scanned = 1;
+    scan();
+    pthread_mutex_unlock(&reg_lock);
+    pthread_mutex_lock(&key_lock);
+    for (int i = 0; i < nkeyinfo; i++)
+        keyinfo[i].has = -1, keyinfo[i].n = 0;
+    pthread_mutex_unlock(&key_lock);
+    fx->console_print("kNVSE: overrides reloaded (%d sets)", nsets);
+    if (c->script && !fx->is_console()) fx->log("kNVSE: kNVSEReset was called from a script (%08X)", FORM_ID(c->script));
+    return 1;
+}
+// playing a KF on an actor: attached if needed, then activated (from the start)
+static int play_path(uint32_t actor, const char *path, int fp, int prio, int start_over, float weight, float ease,
+                     uint32_t sync) {
+    uint32_t ad = anim_data(actor, fp);
+    if (!ad) return 0;
+    uint32_t s = actor_sequence(ad, path);
+    if (!s) return 0;
+    uint32_t mgr = AD_MGR(ad);
+    if (rds32(s + 0x44)) {   // playing: deactivated first, to start over
+        uint32_t d[2] = {s, fbits(0)};
+        fx->call_this(FNV_MGR_DEACTIVATE, mgr, 2, d);
+    }
+    uint32_t q[6] = {s, (uint32_t)prio, (uint32_t)start_over, fbits(weight < 0 ? rdsf(s + 0x1c) : weight), fbits(ease),
+                     sync};
+    int ok = fx->call_this(FNV_MGR_ACTIVATE, mgr, 6, q) & 0xff;
+    if (ok) track(ad, s, 0);
+    return ok;
+}
+static int c_playanimationpath(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    if (!is_actor(c->this_obj)) return 1;
+    *r = play_path(c->this_obj, p, opt_int(&a[1], -1), 0, 1, -1, 0, 0);
+    return 1;
+}
+static int c_activateanim(const FMECall *c, double *r) {
+    ARGS(7);
+    char p[600], sp[600];
+    arg_path(&a[0], p, sizeof p);
+    if (!is_actor(c->this_obj)) return 1;
+    uint32_t sync = 0;
+    if (HAS(6) && a[6].s[0]) {
+        arg_path(&a[6], sp, sizeof sp);
+        sync = find_seq(c->this_obj, sp, opt_int(&a[1], -1), NULL);
+        if (!sync) return 1;
+    }
+    *r = play_path(c->this_obj, p, opt_int(&a[1], -1), opt_int(&a[2], 0), opt_int(&a[3], 1), opt_float(&a[4], -1),
+                   opt_float(&a[5], 0), sync);
+    return 1;
+}
+static int c_deactivateanim(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t ad, s = find_seq(c->this_obj, p, -1, &ad);
+    if (!s || !rds32(s + 0x44)) return 1;
+    uint32_t q[2] = {s, fbits(opt_float(&a[1], 0))};
+    *r = fx->call_this(FNV_MGR_DEACTIVATE, AD_MGR(ad), 2, q) & 0xff;
+    return 1;
+}
+static int c_crossfadeanims(const FMECall *c, double *r) {
+    ARGS(8);
+    char src[600], dst[600];
+    arg_path(&a[0], src, sizeof src);
+    arg_path(&a[1], dst, sizeof dst);
+    int fp = opt_int(&a[2], -1);
+    uint32_t ad, s = find_seq(c->this_obj, src, fp, &ad);
+    if (!s || !rds32(s + 0x44)) return 1;
+    uint32_t d = actor_sequence(ad, dst), sync = 0;
+    if (!d) return 1;
+    if (HAS(7) && a[7].s[0]) {
+        char sp[600];
+        arg_path(&a[7], sp, sizeof sp);
+        sync = seq_on(ad, sp);
+        if (!sync) return 1;
+    }
+    uint32_t q[7] = {s,
+                     d,
+                     fbits(opt_float(&a[3], 0.2f)),
+                     (uint32_t)opt_int(&a[4], 0),
+                     (uint32_t)opt_int(&a[5], 1),
+                     fbits(opt_float(&a[6], rdsf(d + 0x1c))),
+                     sync};
+    *r = fx->call_this(FNV_MGR_CROSSFADE, AD_MGR(ad), 7, q) & 0xff;
+    return 1;
+}
+static int c_blendtoanim(const FMECall *c, double *r) {
+    ARGS(9);
+    char src[600], dst[600];
+    arg_path(&a[0], src, sizeof src);
+    arg_path(&a[1], dst, sizeof dst);
+    uint32_t ad, s = find_seq(c->this_obj, src, opt_int(&a[2], -1), &ad);
+    if (!s) return 1;
+    uint32_t d = actor_sequence(ad, dst), sync = 0;
+    if (!d) return 1;
+    if (HAS(8) && a[8].s[0]) {
+        char sp[600];
+        arg_path(&a[8], sp, sizeof sp);
+        sync = seq_on(ad, sp);
+    }
+    uint32_t q[7] = {d,
+                     fbits(opt_float(&a[3], 0.2f)),
+                     fbits(opt_float(&a[4], 0)),
+                     (uint32_t)opt_int(&a[7], 0),
+                     fbits(opt_float(&a[5], rdsf(s + 0x1c))),
+                     fbits(opt_float(&a[6], rdsf(d + 0x1c))),
+                     sync};
+    *r = fx->call_this(FNV_SEQ_START_BLEND, s, 7, q) & 0xff;
+    if (*r) track(ad, d, 0);
+    return 1;
+}
+static int c_blendtoanimfrompose(const FMECall *c, double *r) {
+    ARGS(6);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[1], -1)), s = ad ? actor_sequence(ad, p) : 0, sync = 0;
+    if (!s) return 1;
+    if (HAS(5) && a[5].s[0]) {
+        char sp[600];
+        arg_path(&a[5], sp, sizeof sp);
+        sync = seq_on(ad, sp);
+    }
+    uint32_t q[5] = {s, fbits(opt_float(&a[3], 0)), fbits(opt_float(&a[2], 0.2f)), (uint32_t)opt_int(&a[4], 0), sync};
+    *r = fx->call_this(FNV_MGR_BLEND_FROM_POSE, AD_MGR(ad), 5, q) & 0xff;
+    if (*r) track(ad, s, 0);
+    return 1;
+}
+static int c_loadanimation(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t ad = anim_data(c->this_obj, (int)a[1].u);
+    *r = ad && actor_sequence(ad, p) != 0;
+    return 1;
+}
+static int c_isanimsequenceplaying(const FMECall *c, double *r) {
+    ARGS(1);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t s = find_seq(c->this_obj, p, -1, NULL);
+    int st = s ? (int)rds32(s + 0x44) : 0;
+    *r = st != 0 && st != 3;
+    return 1;
+}
+static int c_getanimcurrenttime(const FMECall *c, double *r) {
+    ARGS(1);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t s = find_seq(c->this_obj, p, -1, NULL);
+    *r = s ? rdsf(s + 0x3c) : 0;
+    return 1;
+}
+static int c_setanimcurrenttime(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t s = find_seq(c->this_obj, p, -1, NULL);
+    if (!s) return 1;
+    float freq = rdsf(s + 0x28), cur = rdsf(s + 0x3c);
+    if (freq == 0) freq = 1;
+    wrsf(s + 0x48, rdsf(s + 0x48) + (a[1].f - cur) / freq);   // the time offset moved so the sequence is at that time
+    *r = 1;
+    return 1;
+}
+static int c_setanimweight(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t s = find_seq(c->this_obj, p, -1, NULL);
+    if (s) wrsf(s + 0x1c, a[1].f), *r = 1;
+    return 1;
+}
+static int c_getanimweight(const FMECall *c, double *r) {
+    ARGS(1);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t s = find_seq(c->this_obj, p, -1, NULL);
+    *r = s ? rdsf(s + 0x1c) : 0;
+    return 1;
+}
+static int c_setanimcycletype(const FMECall *c, double *r) {
+    ARGS(3);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[2], -1)), s = ad ? actor_sequence(ad, p) : 0;
+    if (s && a[1].u <= 2) wrs32(s + 0x24, a[1].u), *r = 1;
+    return 1;
+}
+static int c_setanimdestframe(const FMECall *c, double *r) {
+    ARGS(3);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t ad = anim_data(c->this_obj, HAS(2) ? a[2].u != 0 : -1), s = ad ? actor_sequence(ad, p) : 0;
+    if (s) wrsf(s + 0x54, a[1].f), *r = 1;
+    return 1;
+}
+static int c_setglobalanimtime(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[1], -1));
+    if (ad) wrsf(ad + 0xd0, a[0].f), *r = 1;
+    return 1;
+}
+static int c_getglobalanimtime(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[0], -1));
+    *r = ad ? rdsf(ad + 0xd0) : 0;
+    return 1;
+}
+static int c_getanimmovementspeedmult(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t ad = anim_data(c->this_obj, -1);
+    if (ad) *r = rdsf(ad + 0x10c);
+    return 1;
+}
+static int c_isanimplayingalt(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ad = anim_data(c->this_obj, -1);
+    for (int i = 0; ad && i < 8; i++) {
+        uint32_t s = rds32(ad + 0xe0 + 4u * (uint32_t)i);
+        if (s && (SEQ_GROUP(s) & 0xff) == (a[0].u & 0xff) && rds32(s + 0x44)) *r = 1;
+    }
+    return 1;
+}
+static int c_getactiveanims(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[0], -1)), mgr = ad ? AD_MGR(ad) : 0;
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod_of(c));
+    uint32_t arr = mgr ? rds32(mgr + 0x38) : 0;
+    uint16_t n = mgr ? rds16(mgr + 0x3e) : 0;
+    for (uint32_t i = 0; arr && i < n; i++) {
+        uint32_t s = rds32(arr + 4 * i);
+        if (!s || !rds32(s + 0x44) || !SEQ_NAME(s)) continue;
+        Val v = {.type = V_STR, .s = (char *)SEQ_NAME(s)};
+        fme_arr_push(id, &v);
+    }
+    *r = id;
+    return 1;
+}
+static int c_getplayinganimsequencepaths(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[0], -1));
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod_of(c));
+    for (int i = 0; i < 8; i++) {
+        uint32_t s = ad ? rds32(ad + 0xe0 + 4u * (uint32_t)i) : 0;
+        Val v = {.type = V_STR, .s = (char *)(s && SEQ_NAME(s) ? SEQ_NAME(s) : "")};
+        fme_arr_push(id, &v);
+    }
+    *r = id;
+    return 1;
+}
+static void put_num(uint32_t id, const char *k, double n) {
+    Val key = {.type = V_STR, .s = (char *)k}, v = {.type = V_NUM, .n = n};
+    fme_arr_set(id, &key, &v);
+}
+static void put_str(uint32_t id, const char *k, const char *s) {
+    Val key = {.type = V_STR, .s = (char *)k}, v = {.type = V_STR, .s = (char *)s};
+    fme_arr_set(id, &key, &v);
+}
+static uint32_t attributes(uint32_t s, uint32_t ad, unsigned gid, uint8_t mod) {
+    uint32_t id = fme_arr_new(ARR_STRINGMAP, mod);
+    put_str(id, "sequenceName", SEQ_NAME(s) ? SEQ_NAME(s) : "");
+    put_num(id, "seqWeight", rdsf(s + 0x1c));
+    put_num(id, "cycleType", rds32(s + 0x24));
+    put_num(id, "frequency", rdsf(s + 0x28));
+    put_num(id, "beginKeyTime", rdsf(s + 0x2c));
+    put_num(id, "endKeyTime", rdsf(s + 0x30));
+    if (ad) {
+        put_num(id, "lastTime", rdsf(s + 0x34));
+        put_num(id, "weightedLastTime", rdsf(s + 0x38));
+        put_num(id, "lastScaledTime", rdsf(s + 0x3c));
+        put_num(id, "state", rds32(s + 0x44));
+        put_num(id, "offset", rdsf(s + 0x48));
+        put_num(id, "startTime", rdsf(s + 0x4c));
+        put_num(id, "endTime", rdsf(s + 0x50));
+        put_num(id, "calculatedTime", rdsf(s + 0x3c));
+    }
+    const char *acc = gp(rds32(s + 0x5c));
+    put_str(id, "accumRootName", acc ? acc : "");
+    if (gid != 0xffff) {
+        unsigned b = gid & 0xff;
+        put_num(id, "animGroupId", gid);
+        if (b < NGROUPS) {
+            groups_init();
+            put_num(id, "sequenceType", rds32(FNV_GROUP_INFO + GI_SIZE * b + 8));
+            put_num(id, "keyType", rds32(FNV_GROUP_INFO + GI_SIZE * b + 0xc));
+            put_str(id, "animGroupName", group_names[b]);
+        }
+        if (ad) put_num(id, "multiplier", 1.0);
+    }
+    float t[512];
+    const char *ks[512];
+    int n = seq_keys(s, t, ks, 512);
+    if (n) {
+        uint32_t times = fme_arr_new(ARR_ARRAY, mod), vals = fme_arr_new(ARR_ARRAY, mod);
+        for (int i = 0; i < n; i++) {
+            Val tv = {.type = V_NUM, .n = t[i]}, sv = {.type = V_STR, .s = (char *)ks[i]};
+            fme_arr_push(times, &tv);
+            fme_arr_push(vals, &sv);
+        }
+        Val k1 = {.type = V_STR, .s = "textKeyTimes"}, v1 = {.type = V_ARR, .arr = times};
+        Val k2 = {.type = V_STR, .s = "textKeyValues"}, v2 = {.type = V_ARR, .arr = vals};
+        fme_arr_set(id, &k1, &v1);
+        fme_arr_set(id, &k2, &v2);
+    }
+    return id;
+}
+static int c_getanimationattributes(const FMECall *c, double *r) {
+    ARGS(1);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t ad = 0, s = 0;
+    unsigned gid = 0xffff;
+    if (is_actor(c->this_obj)) s = find_seq(c->this_obj, p, -1, &ad);
+    if (s) gid = SEQ_GROUP(s);
+    else {   // not on an actor: the file's own sequence, whose group the KFModel keeps
+        uint32_t kf = load_kf(p);
+        s = kf ? kf_seq(kf) : 0;
+        if (s) gid = KF_GROUP(kf);
+        ad = 0;
+    }
+    if (s) *r = attributes(s, ad, gid, mod_of(c));
+    return 1;
+}
+static int c_getplayinganimbysequencetype(const FMECall *c, double *r) {
+    ARGS(2);
+    if (a[0].u > 7) return 1;
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[1], -1)), s = ad ? rds32(ad + 0xe0 + 4 * a[0].u) : 0;
+    if (s) *r = attributes(s, ad, SEQ_GROUP(s), mod_of(c));
+    return 1;
+}
+static int c_getanimpathbysequencetype(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t ad = a[0].u <= 7 ? anim_data(c->this_obj, opt_int(&a[1], -1)) : 0,
+             s = ad ? rds32(ad + 0xe0 + 4 * a[0].u) : 0;
+    ret_str(c, r, s && SEQ_NAME(s) ? SEQ_NAME(s) : "");
+    return 1;
+}
+// the KF files the actor would play for a group with its weapon now: the overrides that pass, else the game's own
+static int c_getanimationsbyanimgroup(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!is_actor(c->this_obj)) return 1;
+    ensure_scanned();
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[1], -1)), actor = c->this_obj;
+    if (!ad) return 1;
+    uint32_t wi = weapon_info(actor);
+    uint32_t q[4] = {a[0].u & 0xff, wi, 0, ad};
+    int full = (int)(fx->call_this(FNV_ANIM_ACTOR_GROUP, actor, 4, q) & 0xffff);
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod_of(c));
+    Choice ch;
+    pthread_mutex_lock(&reg_lock);
+    int found = choose(ad, full, NULL, &ch);
+    if (found) {
+        Set *s = &sets[ch.set];
+        for (int i = 0; i < s->nf; i++)
+            if (s->f[i].group == full && !s->f[i].off && s->f[i].kind == K_NORMAL) {
+                Val v = {.type = V_STR, .s = s->f[i].path};
+                fme_arr_push(id, &v);
+            }
+    }
+    pthread_mutex_unlock(&reg_lock);
+    if (!found) {   // the game's: the group's sequence(s) in the map
+        uint32_t out = gcalloc(1, 4), k[2] = {(uint32_t)full, out};
+        if (fx->call_this(FNV_MAP_LOOKUP, AD_MAP(ad), 2, k) & 0xff) {
+            uint32_t base = rds32(out);
+            for (int i = 0; base && i < 64; i++) {
+                uint32_t ia[1] = {(uint32_t)i}, s = fx->call_this(rds32(rds32(base) + 0x10), base, 1, ia);
+                if (!s) break;
+                Val v = {.type = V_STR, .s = (char *)(SEQ_NAME(s) ? SEQ_NAME(s) : "")};
+                fme_arr_push(id, &v);
+                if (fx->call_this(rds32(rds32(base) + 0xc), base, 0, NULL) & 0xff) break;   // a single
+            }
+        }
+        gfree(out);
+    }
+    *r = id;
+    return 1;
+}
+static int c_playgroupalt(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t actor = c->this_obj, ad = anim_data(actor, -1);
+    if (!ad) return 1;
+    uint32_t q[4] = {a[0].u & 0xff, weapon_info(actor), 0, ad};
+    uint32_t full = fx->call_this(FNV_ANIM_ACTOR_GROUP, actor, 4, q) & 0xffff;
+    int st = group_seq_type(full & 0xff);
+    if (st < 0) return 1;
+    uint32_t p[4] = {full, (uint32_t)opt_int(&a[1], 1), 0xffffffffu, (uint32_t)st};
+    *r = fx->call_this(FNV_ANIM_PLAY_GROUP, ad, 4, p) != 0;
+    return 1;
+}
+static int c_queuenextanim(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t ad = anim_data(c->this_obj, opt_int(&a[1], -1)), kf = load_kf(p);
+    if (!ad || !kf) return 1;
+    int g = (int)KF_GROUP(kf);
+    if (g == 0xffff || nqueued >= 64) return 1;
+    Queued *q = &queued[nqueued++];
+    q->ad = ad;
+    q->group = g;
+    snprintf(q->path, sizeof q->path, "%s", p);
+    *r = 1;
+    return 1;
+}
+static int c_isanimqueued(const FMECall *c, double *r) {
+    ARGS(1);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    for (int i = 0; i < nqueued; i++)
+        if (!strcasecmp(queued[i].path, p) &&
+            (queued[i].ad == anim_data(c->this_obj, 0) || queued[i].ad == anim_data(c->this_obj, 1)))
+            *r = 1;
+    return 1;
+}
+static int c_registercustomanimgroup(const FMECall *c, double *r) {
+    ARGS(3);
+    if (!a[0].s[0] || !a[1].u) return 1;
+    uint32_t s = FORM_ID(a[1].u), cl = HAS(2) && a[2].u ? FORM_ID(a[2].u) : 0;
+    for (int i = 0; i < ncustoms; i++)
+        if (!strcasecmp(customs[i].name, a[0].s) && customs[i].script == s && customs[i].cleanup == cl) return 1;
+    if (ncustoms >= 64) return 1;
+    Custom *cu = &customs[ncustoms++];
+    snprintf(cu->name, sizeof cu->name, "%s", a[0].s);
+    cu->script = s;
+    cu->cleanup = cl;
+    *r = 1;
+    (void)c;
+    return 1;
+}
+static int c_thisanim(const FMECall *c, double *r) {
+    ret_str(c, r, this_anim);
+    return 1;
+}
+static int c_thisanimdir(const FMECall *c, double *r) {
+    char d[600];
+    snprintf(d, sizeof d, "%s", this_anim);
+    char *s = strrchr(d, '\\');
+    if (s)
+        *s = 0;
+    else
+        d[0] = 0;
+    ret_str(c, r, d);
+    return 1;
+}
+// text keys: AddAnimTextKey / RemoveAnimTextKey / SetAnimTextKeys keep their keys with this file's text key reader;
+// the KF's own key data (Hit, Eject...) isn't rewritten
+static int c_addanimtextkey(const FMECall *c, double *r) {
+    ARGS(3);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    pthread_mutex_lock(&key_lock);
+    KeyInfo *ki = keys_named(p, 1);
+    ki->extra_t = realloc(ki->extra_t, sizeof(float) * (size_t)(ki->extra_n + 1));
+    ki->extra_s = realloc(ki->extra_s, sizeof(char *) * (size_t)(ki->extra_n + 1));
+    ki->extra_t[ki->extra_n] = a[1].f;
+    ki->extra_s[ki->extra_n++] = strdup(a[2].s);
+    if (ki->has >= 0) key_add(ki, a[1].f, a[2].s);
+    pthread_mutex_unlock(&key_lock);
+    *r = 1;
+    (void)c;
+    return 1;
+}
+static int c_removeanimtextkey(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    pthread_mutex_lock(&key_lock);
+    KeyInfo *ki = keys_named(p, 0);
+    if (ki && (int)a[1].u >= 0 && (int)a[1].u < ki->extra_n) {
+        free(ki->extra_s[a[1].u]);
+        for (int i = (int)a[1].u; i < ki->extra_n - 1; i++)
+            ki->extra_t[i] = ki->extra_t[i + 1], ki->extra_s[i] = ki->extra_s[i + 1];
+        ki->extra_n--;
+        ki->has = -1;
+        ki->n = 0;
+        *r = 1;
+    }
+    pthread_mutex_unlock(&key_lock);
+    (void)c;
+    return 1;
+}
+static int c_getanimtextkeytime(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    *r = -1;
+    uint32_t s = find_seq(c->this_obj, p, -1, NULL);
+    if (!s) {
+        uint32_t kf = load_kf(p);
+        s = kf ? kf_seq(kf) : 0;
+    }
+    if (s) {
+        float t[512];
+        const char *ks[512];
+        int n = seq_keys(s, t, ks, 512);
+        for (int i = 0; i < n; i++)
+            if (!strcasecmp(ks[i], a[1].s)) {
+                *r = t[i];
+                return 1;
+            }
+    }
+    pthread_mutex_lock(&key_lock);   // keys added with AddAnimTextKey
+    KeyInfo *ki = keys_named(p, 0);
+    for (int i = 0; ki && i < ki->extra_n; i++)
+        if (!strcasecmp(ki->extra_s[i], a[1].s)) {
+            *r = ki->extra_t[i];
+            break;
+        }
+    pthread_mutex_unlock(&key_lock);
+    return 1;
+}
+static int c_getanimhandtype(const FMECall *c, double *r) {
+    ARGS(1);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    *r = -1;
+    uint32_t s = find_seq(c->this_obj, p, -1, NULL);
+    if (s && SEQ_GROUP(s) != 0xffff) {
+        *r = (SEQ_GROUP(s) >> 8) & 0xf;
+        return 1;
+    }
+    char stem[200];
+    snprintf(stem, sizeof stem, "%s", base_name(p));
+    stem[strcspn(stem, "_ .")] = 0;
+    int g = group_of_stem(stem);
+    if (g >= 0) *r = (g >> 8) & 0xf;
+    return 1;
+}
+// GetDirectoryFiles path [archive types]: loose files matching the wildcard (archives aren't searched here)
+static int c_getdirectoryfiles(const FMECall *c, double *r) {
+    ARGS(2);
+    char rel[600];
+    snprintf(rel, sizeof rel, "%s", a[0].s);
+    for (char *q = rel; *q; q++)
+        if (*q == '/') *q = '\\';
+    char prefix_given[600];
+    snprintf(prefix_given, sizeof prefix_given, "%s", rel);
+    char full[700];
+    if (starts_ci(rel, "data\\"))
+        snprintf(full, sizeof full, "%s", rel);
+    else
+        snprintf(full, sizeof full, "Data\\%s", rel);
+    char *slash = strrchr(full, '\\'), pattern[300] = "*";
+    if (slash && (strchr(slash, '*') || strchr(slash, '?') || strchr(slash, '.'))) {
+        snprintf(pattern, sizeof pattern, "%s", slash + 1);
+        *slash = 0;
+        char *ps = strrchr(prefix_given, '\\');
+        if (ps)
+            ps[1] = 0;
+        else
+            prefix_given[0] = 0;
+    } else if (prefix_given[0] && prefix_given[strlen(prefix_given) - 1] != '\\')
+        strcat(prefix_given, "\\");
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod_of(c));
+    char host[1300];
+    if (find_ci(full, host, sizeof host)) {
+        DIR *d = opendir(host);
+        struct dirent *e;
+        while (d && (e = readdir(d))) {
+            if (e->d_name[0] == '.' || fnmatch(pattern, e->d_name, FNM_CASEFOLD)) continue;
+            char item[1000];
+            snprintf(item, sizeof item, "%s%s", prefix_given, e->d_name);
+            Val v = {.type = V_STR, .s = item};
+            fme_arr_push(id, &v);
+        }
+        if (d) closedir(d);
+    }
+    *r = id;
+    return 1;
+}
+static int c_getknvsesetting(const FMECall *c, double *r) {
+    ARGS(1);
+    Setting *s = setting_named(a[0].s);
+    *r = s ? s->v : 0;
+    (void)c;
+    return 1;
+}
+static int c_setknvsesetting(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!strcasecmp(a[0].s, "sLegacyAnimTimePaths") || !strcasecmp(a[0].s, "LegacyAnimTimePaths")) {
+        snprintf(legacy_paths, sizeof legacy_paths, "%s", a[1].s);
+        *r = 1;
+        return 1;
+    }
+    Setting *s = setting_named(a[0].s);
+    char *e;
+    double v = strtod(a[1].s, &e);
+    if (!s || e == a[1].s) return 1;
+    s->v = v < s->lo ? s->lo : v > s->hi ? s->hi : v;
+    if (s->is_bool) s->v = s->v != 0;
+    *r = 1;
+    (void)c;
+    return 1;
+}
+static int c_knvsetogglesetting(const FMECall *c, double *r) {
+    ARGS(1);
+    Setting *s = setting_named(a[0].s);
+    if (!s || !s->is_bool) return 1;
+    s->v = !s->v;
+    *r = s->v;
+    (void)c;
+    return 1;
+}
+// PlayAnimSequenceEx / SetAnimSequenceFrequencyAlt: a sequence a model carries (doors, activators): the controller
+// manager on the reference's 3D (NiObjectNET's controller, +0xc; NiObject::GetRTTI is virtual 2)
+static uint32_t ref_node(uint32_t ref) {
+    uint32_t rs = ref ? rds32(ref + 0x64) : 0;
+    return rs ? rds32(rs + 0x14) : 0;
+}
+static uint32_t find_manager(uint32_t node, const char *child) {
+    if (!node) return 0;
+    if (child && child[0]) {
+        uint32_t g = gstrdup(child);
+        uint32_t found = fx->call(0x004aae30u, 2, (uint32_t[]){node, g});   // NiNode lookup by name (cdecl)
+        gfree(g);
+        node = found;
+        if (!node) return 0;
+    }
+    uint32_t ctl = rds32(node + 0xc);
+    if (ctl && fx->call_this(rds32(rds32(ctl) + 8), ctl, 0, NULL) == NI_RTTI_CONTROLLER_MANAGER) return ctl;
+    return 0;
+}
+static uint32_t named_seq(uint32_t mgr, const char *name) {
+    uint32_t arr = mgr ? rds32(mgr + 0x38) : 0;
+    uint16_t n = mgr ? rds16(mgr + 0x3e) : 0;
+    for (uint32_t i = 0; arr && i < n; i++) {
+        uint32_t s = rds32(arr + 4 * i);
+        if (s && SEQ_NAME(s) && !strcmp(SEQ_NAME(s), name)) return s;
+    }
+    return 0;
+}
+static int c_playanimsequenceex(const FMECall *c, double *r) {
+    ARGS(4);
+    uint32_t mgr = find_manager(ref_node(c->this_obj), HAS(1) ? a[1].s : NULL), s = named_seq(mgr, a[0].s);
+    if (!s || rds32(s + 0x44)) return 1;
+    uint32_t q[6] = {s, (uint32_t)opt_int(&a[2], 0), 1, fbits(rdsf(s + 0x1c)), fbits(opt_float(&a[3], 0)), 0};
+    *r = fx->call_this(FNV_MGR_ACTIVATE, mgr, 6, q) & 0xff;
+    return 1;
+}
+static int c_setanimsequencefrequencyalt(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t mgr = find_manager(ref_node(c->this_obj), HAS(2) ? a[2].s : NULL), s = named_seq(mgr, a[0].s);
+    if (s) wrsf(s + 0x28, a[1].f), *r = 1;
+    return 1;
+}
+static int c_isanimadditive(const FMECall *c, double *r) {
+    (void)c;
+    *r = 0;   // additive animations aren't written yet
+    return 1;
+}
+static int c_zero(const FMECall *c, double *r) {
+    (void)c;
+    *r = 0;
+    return 1;
+}
+static int c_minus_one(const FMECall *c, double *r) {
+    (void)c;
+    *r = -1;
+    return 1;
+}
+
+// ---- the table: kNVSE's commands as it registers them (opcode base 0x3920), with their parameter types ----
+// return: 0 number, 1 form, 2 string, 3 array. Parameters: hex bytes of the game's types, 0x80 for optional ones
+// (00 string, 01 integer, 02 float, 0a animation group, 3d any form).
+static const struct {
+    const char *name, *alias;
+    int ret, ref;
+    const char *params;
+    FMEExecute fn;
+} impl[] = {
+    {"ForcePlayIdle", "", 0, 1, "3d81", c_zero},
+    {"SetWeaponAnimationPath", "", 0, 0, "3d010100", c_setweaponanimationpath},
+    {"SetActorAnimationPath", "", 0, 0, "01010081bd81", c_setactoranimationpath},
+    {"PlayAnimationPath", "", 0, 1, "0081", c_playanimationpath},
+    {"ForceStopIdle", "", 0, 1, "81", c_zero},
+    {"kNVSEReset", "", 0, 0, "", c_knvsereset},
+    {"PlayGroupAlt", "", 0, 1, "0a81", c_playgroupalt},
+    {"CreateIdleAnimForm", "", 1, 0, "0081", c_zero},
+    {"EjectWeapon", "", 0, 1, "", c_zero},
+    {"GetPlayingAnimBySequenceType", "GetAnimByType", 3, 1, "0181", c_getplayinganimbysequencetype},
+    {"GetPlayingAnimSequencePaths", "GetAnimsByType", 3, 1, "81", c_getplayinganimsequencepaths},
+    {"GetAnimationAttributes", "GetAnimAttrs", 3, 0, "00", c_getanimationattributes},
+    {"GetAnimationsByAnimGroup", "GetAnimsByGroup", 3, 1, "0a81", c_getanimationsbyanimgroup},
+    {"ForceFireWeapon", "", 0, 1, "", c_zero},
+    {"SetAnimTextKeys", "", 0, 0, NULL, c_zero},   // NVSE expression arguments (arrays): fme_knvse_expr
+    {"EraseCurrentAnimAction", "", 0, 1, "", c_zero},
+    {"SetAnimCurrentTime", "", 0, 1, "0002", c_setanimcurrenttime},
+    {"CopyAnimationsToForm", "", 0, 0, "3d3d", c_copyanimationstoform},
+    {"IsAnimSequencePlaying", "", 0, 1, "00", c_isanimsequenceplaying},
+    {"ActivateAnim", "", 0, 1, "00818181828280", c_activateanim},
+    {"DeactivateAnim", "", 0, 1, "0082", c_deactivateanim},
+    {"CrossFadeAnims", "", 0, 1, "000081828181828280", c_crossfadeanims},
+    {"BlendToAnimFromPose", "", 0, 1, "008182828180", c_blendtoanimfrompose},
+    {"BlendToAnim", "", 0, 1, "000081828282828180", c_blendtoanim},
+    {"SetAnimWeight", "", 0, 0, "0002", c_setanimweight},
+    {"SetGlobalAnimTime", "", 0, 1, "0281", c_setglobalanimtime},
+    {"GetGlobalAnimTime", "", 0, 1, "81", c_getglobalanimtime},
+    {"GetAnimCurrentTime", "", 0, 1, "00", c_getanimcurrenttime},
+    {"RegisterCustomAnimGroup", "", 0, 0, "003dbd", c_registercustomanimgroup},
+    {"QueueNextAnim", "", 0, 1, "0081", c_queuenextanim},
+    {"IsAnimQueued", "", 0, 1, "00", c_isanimqueued},
+    {"GetAnimInterpPriority", "", 0, 0, "0000", c_minus_one},
+    {"SetAnimInterpPriority", "", 0, 0, "000001", c_zero},
+    {"AddAnimTextKey", "", 0, 0, "000200", c_addanimtextkey},
+    {"RemoveAnimTextKey", "", 0, 0, "0001", c_removeanimtextkey},
+    {"CopyAnimPriorities", "", 0, 1, "0000", c_zero},
+    {"IsAnimPlayingAlt", "", 0, 1, "0a", c_isanimplayingalt},
+    {"SetAnimDestFrame", "", 0, 1, "000281", c_setanimdestframe},
+    {"GetAnimPathBySequenceType", "GetAnimPathByType", 2, 1, "0181", c_getanimpathbysequencetype},
+    {"GetAnimHandType", "", 0, 1, "00", c_getanimhandtype},
+    {"GetAnimTextKeyTime", "", 0, 1, "0000", c_getanimtextkeytime},
+    {"SetAnimAdditive", "", 0, 1, "0081808281", c_zero},
+    {"ThisAnim", "", 2, 0, "", c_thisanim},
+    {"ThisAnimDir", "", 2, 0, "", c_thisanimdir},
+    {"GetAnimWeight", "", 0, 1, "00", c_getanimweight},
+    {"GetDirectoryFiles", "", 3, 0, "0081", c_getdirectoryfiles},
+    {"GetActiveAnims", "", 3, 1, "81", c_getactiveanims},
+    {"IsAnimAdditive", "", 0, 1, "00", c_isanimadditive},
+    {"SetAnimCycleType", "", 0, 1, "000181", c_setanimcycletype},
+    {"SetAnimAdditiveInterpsWeightMult", "", 0, 1, "0000020181", c_zero},
+    {"GetAnimMovementSpeedMult", "", 0, 1, "", c_getanimmovementspeedmult},
+    {"CloneAnimation", "", 0, 1, "", c_zero},
+    {"PlayAnimSequenceEx", "", 0, 1, "00808182", c_playanimsequenceex},
+    {"SetAnimSequenceFrequencyAlt", "", 0, 1, "000280", c_setanimsequencefrequencyalt},
+    {"LoadAnimation", "LoadAnim", 0, 1, "0001", c_loadanimation},
+    {"CanFireWeapon", "", 0, 1, "", c_zero},
+    {"GetkNVSESetting", "", 0, 0, "00", c_getknvsesetting},
+    {"SetkNVSESetting", "", 0, 0, "0000", c_setknvsesetting},
+    {"kNVSEToggleSetting", "", 0, 0, "00", c_knvsetogglesetting},
+    {"SetFormAnimationPath", "", 0, 0, "3d01010081bd81", c_setformanimationpath},
+};
+static uint8_t ret_of[0x8000];
+int fme_knvse_ret_type(uint16_t op) {
+    return op >= 0x3920 && op < 0x3920 + sizeof impl / sizeof impl[0] ? ret_of[op] : -1;
+}
+int fme_knvse_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p) {
+    if (!fx) fx = fme_api();
+    if (op < 0x3920 || op >= 0x3920 + sizeof impl / sizeof impl[0]) return 0;
+    size_t i = op - 0x3920u;
+    if (strcasecmp(impl[i].name, name) || !impl[i].params) return 0;
+    int n = 0;
+    for (const char *h = impl[i].params; h[0] && h[1] && n < 22; h += 2) {
+        unsigned b;
+        sscanf(h, "%2x", &b);
+        p[n++] = (FMEParam){"", b & 0x7f, (b & 0x80) != 0};
+    }
+    cmd->nparams = n;
+    cmd->params = p;
+    cmd->execute = impl[i].fn;
+    cmd->short_name = impl[i].alias;
+    cmd->needs_ref = impl[i].ref;
+    ret_of[op] = (uint8_t)impl[i].ret;
+    return 1;
+}
+int fme_knvse_has(const char *name) {
+    for (size_t i = 0; i < sizeof impl / sizeof impl[0]; i++)
+        if (!strcasecmp(impl[i].name, name)) return impl[i].fn != c_zero && impl[i].fn != c_minus_one;
+    return 0;
+}
+
+// ---- once a frame (fme.c): text keys, polled conditions, movement events ----
+void fme_knvse_frame(void) {
+    if (!fx) fx = fme_api();
+    if (!main_known) {
+        main_thread = pthread_self();
+        main_known = 1;
+        settings_load();
+    }
+    ensure_scanned();
+    if (!player()) return;
+    keys_frame();
+    poll_frame();
+    moves_frame();
+}
+// a save loaded: the actors' animation data are new
+void fme_knvse_on_load(void) {
+    memset(picks, 0, sizeof picks);
+    memset(conds, 0, sizeof conds);
+    nmoves = 0;
+    npolled = 0;
+    nqueued = 0;
+    pthread_mutex_lock(&key_lock);
+    ntracks = 0;
+    pthread_mutex_unlock(&key_lock);
+}

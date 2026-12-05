@@ -723,6 +723,8 @@ void fme_frame(CPU *c) {
         void fme_events_frame(void);
         CPU saved = *c;
         fme_events_frame();
+        void fme_knvse_frame(void);
+        fme_knvse_frame();   // kNVSE's text keys, polled conditions and events (fme_knvse.c)
         *c = saved;
     }
     if (done || !ready) return;
