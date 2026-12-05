@@ -202,3 +202,6 @@ a2f800 { if (rd32(R_esp) == 0x4953e4u) { int fme_knvse_blend_from_pose(uint32_t,
 8bab52 { int fme_knvse_npc_load_round(uint32_t, uint32_t, uint32_t, uint32_t); if (fme_knvse_npc_load_round(rd32(R_ebp + 0xffffff60u), rd32(R_ebp + 0xffffffc8u), rd32(R_ebp + 0xffffffccu), rd32(R_esp + 4))) { R_esp += 24; goto L_8bab57; } }
 8bab57 { void fme_knvse_npc_load_round_after(void); fme_knvse_npc_load_round_after(); }
 8babfb { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_knvse_npc_loop_end(uint32_t, uint32_t); int r_ = fme_knvse_npc_loop_end(rd32(R_ebp + 0xffffff60u), rd32(R_ebp + 0xffffffbcu)); c->esp = e_; c->ebp = b_; if (r_) { R_esp += 16; goto L_8bacd2; } }
+# kNVSE bFixSpineBlendBug: aim up / down layers aren't ended by BlendOut; aims cross-fade within their section
+4996e7 { int fme_knvse_spine_skip_clear(void); if (fme_knvse_spine_skip_clear()) goto L_499709; }
+4949a0 { int fme_knvse_aim_start(uint32_t, uint32_t, int); if (fme_knvse_aim_start(R_ecx, rd32(R_esp + 4), (int)rd32(R_esp + 12))) { R_eax = rd32(R_esp + 4); R_esp += 16; return; } }

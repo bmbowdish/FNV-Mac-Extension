@@ -16,7 +16,7 @@
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
 // bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, bFixNPCLoopingReloads, and its blend smoothing (bBlendSmoothing,
-// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose. The others
+// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose and bFixSpineBlendBug. The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -3900,5 +3900,63 @@ int fme_knvse_npc_loop_end(uint32_t actor, uint32_t ad) {
     fx->call_this(FNV_SET_ACTION_SEQ, actor, 2, a);
     static int n;
     if (n++ < 20) fix_trace("NPCLoopingReloads", "%08X: last round %s plays to its end", FORM_ID(actor), SEQ_NAME(round));
+    return 1;
+}
+
+// ---- bFixSpineBlendBug (with blend smoothing): when the weapon section moves on (attack to aim, aim to iron sights),
+// AnimData::BlendOut ends the aim up and aim down layers (0x4996e7), and the game then starts them again from nothing,
+// so the spine drops to level and comes back up. Here BlendOut leaves them, and an aim, aim up or aim down started over
+// another animation of its section cross-fades from it over the aim's blend-in time (AnimData::TransitionToSequence,
+// 0x4949a0, at its start). Where the next group has no up or down layer (no sequence passed for that section), both
+// layers end with the default blend.
+#define FNV_CLEAR_GROUP 0x00496080u   // AnimData::ClearGroup(section, blend) (thiscall)
+int fme_knvse_spine_skip_clear(void) {
+    return FIX_ON("bFixSpineBlendBug") && blend_on();
+}
+static int aim_group(unsigned g) {
+    static int aim = -2, last;
+    if (aim == -2) groups_init(), aim = group_named("Aim"), last = group_named("AimISDown");
+    return aim >= 0 && (int)(g & 0xff) >= aim && (int)(g & 0xff) <= last;
+}
+// 1: the start is done here (the sequence's caller gets dest)
+int fme_knvse_aim_start(uint32_t ad, uint32_t dest, int seqtype) {
+    if (!ad || !fme_knvse_spine_skip_clear()) return 0;
+    if (!fx) fx = fme_api();
+    if (!dest) {
+        if (seqtype == 5 || seqtype == 6) {
+            float b = rdsf(FNV_DEFAULT_BLEND + 4);
+            for (uint32_t t = 5; t <= 6; t++)
+                if (AD_SEQ(ad, t)) {
+                    uint32_t a[2] = {t, fbits(b)};
+                    fx->call_this(FNV_CLEAR_GROUP, ad, 2, a);
+                }
+        }
+        return 0;
+    }
+    unsigned g = SEQ_GROUP(dest);
+    if (g == 0xffff || !aim_group(g)) return 0;
+    int t = group_seq_type(g & 0xff);
+    if (t < 4 || t > 6 || (seqtype >= 0 && seqtype != t)) return 0;
+    uint32_t src = AD_SEQ(ad, t);
+    if (!src || src == dest || SEQ_STATE(dest) != 0 || kf_no_fix(dest)) return 0;
+    float weight = rdsf(dest + 0x1c);
+    uint32_t actor = AD_ACTOR(ad), proc = is_actor(actor) ? rds32(actor + 0x68) : 0;
+    if (t != 4 && !ad_is_1st(ad) && proc && rds32(proc + 0x28) == 0) {   // up / down: the weight the process gives them
+        uint32_t cur = rds32(proc + 0x1c4 + 4u * (unsigned)(t - 4));
+        if (cur) weight = rdsf(cur + 0x1c), wrsf(dest + 0x1c, weight);
+    }
+    float blend = group_blend_in(dest);
+    uint32_t mgr = AD_MGR(ad);
+    uint32_t q[6] = {dest, 0, 1, fbits(weight), fbits(blend), 0};
+    if (!(fx->call_this(FNV_MGR_ACTIVATE, mgr, 6, q) & 0xff)) return 0;
+    if (SEQ_STATE(src) == 1 || SEQ_STATE(src) == 2) {
+        uint32_t d[2] = {src, fbits(blend)};
+        fx->call_this(FNV_MGR_DEACTIVATE, mgr, 2, d);
+    }
+    wrs32(ad + 0xe0 + 4u * (unsigned)t, dest);
+    wrs16(ad + 0x4c + 2u * (unsigned)t, (uint16_t)g);
+    wrs32(ad + 0x5c + 4u * (unsigned)t, 0);
+    static int n;
+    if (n++ < 20) fix_trace("SpineBlendBug", "%s -> %s over %.2fs", SEQ_NAME(src), SEQ_NAME(dest), blend);
     return 1;
 }
