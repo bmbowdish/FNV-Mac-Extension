@@ -20,8 +20,9 @@
 // bFixOverlappingBlends, bMovementTransitions (the player's _start / _stop clips, in the third person view) and
 // bAimTransitions (the player's aim-in-the-sights _start / _stop clips), bFixWeaponParentSwitch and
 // bEaseWeaponHolster; and the respectEndKey / respectTextKeys text keys with bFixWrongAKeyInRespectEndKeyAnim,
-// bFixMissingPrnKey and bFixWrongPrnKey; and bJamAfterShot (off by default). The others
-// are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
+// bFixMissingPrnKey and bFixWrongPrnKey; and bJamAfterShot (off by default). Also its commands (idle, weapon,
+// priority, SetAnimTextKeys), additive animations, and override KFs packed in the game's open BSA archives. The other
+// fixes are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
 // AnimData::TransitionToSequence (0x4949a0). hooks.txt runs fme_knvse_transition at the four calls kNVSE also takes
@@ -41,6 +42,7 @@
 #include <sys/stat.h>
 #include <pthread.h>
 #include <fnmatch.h>
+#include <zlib.h>
 #include "rt32.h"
 #include "fme.h"
 #include "fme_arrays.h"
@@ -438,13 +440,185 @@ static void walk(Set *s, const char *dir, const char *rel, uint8_t cond, int dep
     }
     closedir(d);
 }
+// ---- AnimGroupOverride inside BSA archives: the archives the game has open (its own, and each plugin's
+// "Data\<plugin>*.bsa") are listed once; their files under meshes\animgroupoverride join the loose ones (a loose file of the same path wins,
+// as the game loads it). KFs load through the game's model loader, which reads archives itself; JSON files are read
+// from them here. BSA version 104: folder records {hash, count, offset} after the 36 byte header, then per folder its
+// name (when flag 1) and file records {hash, size, offset}, then the file names (when flag 2). Flag 4: compressed by
+// default (size bit 30 flips it), flag 0x100: each file's data starts with its path.
+typedef struct {
+    char *path;   // from Data\Meshes: "animgroupoverride\..."
+    int bsa;
+    uint32_t off, size;
+    int comp;
+} BsaFile;
+static BsaFile *bfiles;
+static int nbfiles, capbfiles, nbsa;
+static char *bsa_host[64];
+static uint32_t bsa_flagv[64];
+static void bsa_read(const char *host) {
+    FILE *f = fopen(host, "rb");
+    if (!f) return;
+    uint32_t h[9];
+    if (fread(h, 4, 9, f) != 9 || memcmp(h, "BSA\0", 4) || h[1] != 104 || nbsa >= 64) {
+        fclose(f);
+        return;
+    }
+    uint32_t flags = h[3], nfold = h[4], nfile = h[5], lfile = h[7];
+    if (!(flags & 1) || !(flags & 2) || nfold > 100000 || nfile > 1000000 || lfile > 64u << 20) {
+        fclose(f);
+        return;
+    }
+    int bi = nbsa;
+    uint32_t *cnt = calloc(nfold, 4);
+    fseek(f, (long)h[2], SEEK_SET);
+    for (uint32_t i = 0; i < nfold; i++) {
+        uint8_t r[16];
+        if (fread(r, 1, 16, f) != 16) break;
+        memcpy(&cnt[i], r + 8, 4);
+    }
+    typedef struct { char *folder; uint32_t size, off; } Rec;
+    Rec *recs = calloc(nfile ? nfile : 1, sizeof *recs);
+    uint32_t nr = 0;
+    for (uint32_t i = 0; i < nfold; i++) {
+        int l = fgetc(f);
+        if (l <= 0) break;
+        char name[256];
+        if (fread(name, 1, (size_t)l, f) != (size_t)l) break;
+        name[l - 1] = 0;
+        int want = starts_ci(name, "meshes\\animgroupoverride");
+        char *fold = want ? strdup(name + 7) : NULL;   // from Data\Meshes
+        for (uint32_t k = 0; k < cnt[i] && nr < nfile; k++, nr++) {
+            uint8_t r[16];
+            if (fread(r, 1, 16, f) != 16) break;
+            recs[nr].folder = fold;
+            memcpy(&recs[nr].size, r + 8, 4);
+            memcpy(&recs[nr].off, r + 12, 4);
+        }
+    }
+    char *names = malloc(lfile + 1);
+    if (names && fread(names, 1, lfile, f) == lfile) {
+        names[lfile] = 0;
+        char *q = names;
+        for (uint32_t i = 0; i < nr && q < names + lfile; i++) {
+            size_t l = strlen(q);
+            if (recs[i].folder) {
+                if (nbfiles == capbfiles) {
+                    capbfiles = capbfiles ? capbfiles * 2 : 64;
+                    bfiles = realloc(bfiles, sizeof *bfiles * (size_t)capbfiles);
+                }
+                char full[700];
+                snprintf(full, sizeof full, "%s\\%s", recs[i].folder, q);
+                bfiles[nbfiles++] = (BsaFile){strdup(full), bi, recs[i].off, recs[i].size & 0x3fffffffu,
+                                              ((flags & 4) != 0) ^ ((recs[i].size & 0x40000000u) != 0)};
+            }
+            q += l + 1;
+        }
+    }
+    free(names);
+    free(recs);   // the folder names stay: files point at them... copied above, so they can go
+    free(cnt);
+    fclose(f);
+    bsa_host[bi] = strdup(host);
+    bsa_flagv[bi] = flags;
+    nbsa++;
+}
+static void bsa_scan(void) {   // the archives the game has open: its list at 0x11f8160, nodes {archive, next}
+    int before = nbfiles, seen = 0;
+    for (uint32_t n = rds32(0x011f8160u); n && seen < 512; n = rds32(n + 4), seen++) {
+        uint32_t ar = rds32(n);
+        if (ar < 0x10000) continue;
+        uint32_t nm = fx->call_this(rds32(rds32(ar) + 0x18), ar, 0, NULL);   // its path, "Data\x.bsa"
+        if (nm < 0x10000) continue;
+        char rel[600], host[1200];
+        snprintf(rel, sizeof rel, "%s", (const char *)gp(nm));
+        for (char *q = rel; *q; q++)
+            if (*q == '\\') *q = '/';
+        if (find_ci(rel, host, sizeof host)) bsa_read(host);
+    }
+    if (nbfiles > before) fx->log("kNVSE: %d files under AnimGroupOverride in the game's archives", nbfiles - before);
+}
+// a folder (from Data\Meshes) that has archived files under it
+static int bsa_is_dir(const char *rel) {
+    size_t l = strlen(rel);
+    for (int i = 0; i < nbfiles; i++)
+        if (!strncasecmp(bfiles[i].path, rel, l) && bfiles[i].path[l] == '\\') return 1;
+    return 0;
+}
+// the names right under a folder: is_dir set for folders. Distinct, case ignored; returns how many
+static int bsa_children(const char *rel, char **out, int *is_dir_out, int max) {
+    size_t l = strlen(rel);
+    int n = 0;
+    for (int i = 0; i < nbfiles && n < max; i++) {
+        const char *p = bfiles[i].path;
+        if (strncasecmp(p, rel, l) || p[l] != '\\') continue;
+        p += l + 1;
+        const char *sl = strchr(p, '\\');
+        size_t cl = sl ? (size_t)(sl - p) : strlen(p);
+        int dup = 0;
+        for (int k = 0; k < n && !dup; k++)
+            dup = strlen(out[k]) == cl && !strncasecmp(out[k], p, cl);
+        if (dup) continue;
+        out[n] = strndup(p, cl);
+        is_dir_out[n++] = sl != NULL;
+    }
+    return n;
+}
+// an archived file's bytes (NUL ended)
+static char *bsa_file_text(const BsaFile *b) {
+    FILE *f = fopen(bsa_host[b->bsa], "rb");
+    if (!f) return NULL;
+    char *raw = malloc((size_t)b->size + 1), *out = NULL;
+    if (raw && !fseek(f, (long)b->off, SEEK_SET) && fread(raw, 1, b->size, f) == b->size) {
+        uint32_t at = 0;
+        if (bsa_flagv[b->bsa] & 0x100) at = 1u + (uint8_t)raw[0];
+        if (b->comp && b->size >= at + 4) {
+            uint32_t ul;
+            memcpy(&ul, raw + at, 4);
+            uLongf dl = ul;
+            out = ul < (64u << 20) ? malloc((size_t)ul + 1) : NULL;
+            if (out && uncompress((Bytef *)out, &dl, (Bytef *)raw + at + 4, b->size - at - 4) == Z_OK)
+                out[dl] = 0;
+            else
+                free(out), out = NULL;
+        } else if (at <= b->size) {
+            out = malloc(b->size - at + 1);
+            if (out) memcpy(out, raw + at, b->size - at), out[b->size - at] = 0;
+        }
+    }
+    free(raw);
+    fclose(f);
+    return out;
+}
+static int set_has_file(const Set *s, const char *path) {
+    for (int i = 0; i < s->nf; i++)
+        if (!strcasecmp(s->f[i].path, path)) return 1;
+    return 0;
+}
+// the archived KFs under rel (from Data\Meshes) into the set, as walk does the loose ones
+static void bsa_walk(Set *s, const char *rel) {
+    static const char *cn[] = {"", "male", "female", "human", "hurt", "mod1", "mod2", "mod3"};
+    size_t l = strlen(rel);
+    for (int i = 0; i < nbfiles; i++) {
+        const char *p = bfiles[i].path;
+        if (strncasecmp(p, rel, l) || p[l] != '\\' || set_has_file(s, p)) continue;
+        uint8_t c = C_NONE;
+        for (const char *q = p + l + 1, *sl; (sl = strchr(q, '\\')); q = sl + 1)
+            for (int k = 1; k < 8; k++)
+                if ((size_t)(sl - q) == strlen(cn[k]) && !strncasecmp(q, cn[k], (size_t)(sl - q))) c = (uint8_t)k;
+        set_add_file(s, p, c);
+    }
+}
 // a folder with _male and _1stperson: up to two sets. rel: from Data\Meshes. Returns how many sets it made.
 static int load_folder(const char *rel, int cls, int prio, int out[2]) {
     int n = 0;
     for (int fp = 0; fp < 2; fp++) {
         char r[700], host[1200];
         snprintf(r, sizeof r, "Data\\Meshes\\%s\\%s", rel, fp ? "_1stperson" : "_male");
-        if (!find_ci(r, host, sizeof host) || !is_dir(host)) continue;
+        char br[700];
+        snprintf(br, sizeof br, "%s\\%s", rel, fp ? "_1stperson" : "_male");
+        int loose = find_ci(r, host, sizeof host) && is_dir(host), packed = bsa_is_dir(br);
+        if (!loose && !packed) continue;
         char src[400];
         snprintf(src, sizeof src, "%s", rel);
         int si = new_set(src, fp, cls);
@@ -452,7 +626,8 @@ static int load_folder(const char *rel, int cls, int prio, int out[2]) {
         s->prio = prio;
         char mr[700];
         snprintf(mr, sizeof mr, "%s\\%s", rel, fp ? "_1stperson" : "_male");
-        walk(s, host, mr, C_NONE, 0);
+        if (loose) walk(s, host, mr, C_NONE, 0);
+        if (packed) bsa_walk(s, mr);
         if (!s->nf) {
             nsets--;
             continue;
@@ -627,9 +802,12 @@ static void target_form(uint32_t id, const int *si, int n, int depth) {
 static int json_file_cmp(const void *a, const void *b) {
     return strcasecmp(*(char *const *)a, *(char *const *)b);
 }
+static void load_json_text(char *text, const char *name, int file_rank);
 static void load_json(const char *host, const char *name, int file_rank) {
     char *text = read_file(host);
-    if (!text) return;
+    if (text) load_json_text(text, name, file_rank);
+}
+static void load_json_text(char *text, const char *name, int file_rank) {
     const char *p = text;
     J root;
     if (!jparse(&p, &root, 0) || root.t != 4) {
@@ -732,28 +910,53 @@ static void load_prefs(void) {
 static void scan(void) {
     groups_init();
     load_prefs();
+    bsa_scan();
     char root[1200];
-    if (!find_ci("Data/Meshes/AnimGroupOverride", root, sizeof root)) {
+    int has_root = find_ci("Data/Meshes/AnimGroupOverride", root, sizeof root);
+    if (!has_root && !nbfiles) {
         fx->log("kNVSE: no Data\\Meshes\\AnimGroupOverride folder");
         return;
     }
-    DIR *d = opendir(root);
-    if (!d) return;
+    if (!has_root) snprintf(root, sizeof root, "/nonexistent");
     char *names[4096];
     int nn = 0;
+    DIR *d = has_root ? opendir(root) : NULL;
     struct dirent *e;
-    while ((e = readdir(d)) && nn < 4096)
+    while (d && (e = readdir(d)) && nn < 4096)
         if (e->d_name[0] != '.') names[nn++] = strdup(e->d_name);
-    closedir(d);
+    if (d) closedir(d);
+    {   // the archived ones that aren't loose too
+        char *bn[1024];
+        int bd[1024], nb = bsa_children("animgroupoverride", bn, bd, 1024);
+        for (int k = 0; k < nb; k++) {
+            int dup = 0;
+            for (int j = 0; j < nn && !dup; j++)
+                dup = !strcasecmp(names[j], bn[k]);
+            if (!dup && nn < 4096)
+                names[nn++] = bn[k];
+            else
+                free(bn[k]);
+        }
+    }
     qsort(names, (size_t)nn, sizeof *names, json_file_cmp);   // alphabetical: later names win
     int files = 0, jsons = 0;
     for (int i = 0; i < nn; i++) {
-        char full[1300];
+        char full[1300], brel[700];
         snprintf(full, sizeof full, "%s/%s", root, names[i]);
+        snprintf(brel, sizeof brel, "animgroupoverride\\%s", names[i]);
         size_t l = strlen(names[i]);
-        if (!is_dir(full)) {
+        if (!is_dir(full) && !bsa_is_dir(brel)) {
             if (l > 5 && !strcasecmp(names[i] + l - 5, ".json")) {
-                load_json(full, names[i], ++jsons);
+                struct stat st;
+                if (!stat(full, &st))
+                    load_json(full, names[i], ++jsons);
+                else
+                    for (int k = 0; k < nbfiles; k++)
+                        if (!strcasecmp(bfiles[k].path, brel)) {
+                            char *text = bsa_file_text(&bfiles[k]);
+                            if (text) load_json_text(text, names[i], ++jsons);
+                            break;
+                        }
             }
             continue;
         }
@@ -763,13 +966,32 @@ static void scan(void) {
         snprintf(rel, sizeof rel, "AnimGroupOverride\\%s", names[i]);
         int si[2], n = load_folder(rel, 1, 0, si);
         target_sets(T_MOD, (uint32_t)mi, si, n);
+        char *subs[1024];
+        int nsub = 0;
         DIR *sub = opendir(full);
         struct dirent *f;
-        while (sub && (f = readdir(sub))) {
+        while (sub && (f = readdir(sub)) && nsub < 1024) {
             if (f->d_name[0] == '.' || f->d_name[0] == '_') continue;
             char fullsub[1500];
             snprintf(fullsub, sizeof fullsub, "%s/%s", full, f->d_name);
-            if (!is_dir(fullsub)) continue;
+            if (is_dir(fullsub)) subs[nsub++] = strdup(f->d_name);
+        }
+        if (sub) closedir(sub);
+        {
+            char *bn[1024];
+            int bd[1024], nb = bsa_children(brel, bn, bd, 1024);
+            for (int k = 0; k < nb; k++) {
+                int dup = !bd[k] || bn[k][0] == '_';
+                for (int j = 0; j < nsub && !dup; j++)
+                    dup = !strcasecmp(subs[j], bn[k]);
+                if (!dup && nsub < 1024)
+                    subs[nsub++] = bn[k];
+                else
+                    free(bn[k]);
+            }
+        }
+        for (int si_ = 0; si_ < nsub; si_++) {
+            struct { const char *d_name; } fs_ = {subs[si_]}, *f = &fs_;
             uint32_t id = form_in_mod(mi, f->d_name);
             if (!id) {
                 fx->log("kNVSE: AnimGroupOverride\\%s\\%s isn't a form id folder; skipped", names[i], f->d_name);
@@ -784,7 +1006,8 @@ static void scan(void) {
             int s2[2], n2 = load_folder(r2, 1, 0, s2);
             target_form(id, s2, n2, 0);
         }
-        if (sub) closedir(sub);
+        for (int si_ = 0; si_ < nsub; si_++)
+            free(subs[si_]);
     }
     for (int i = 0; i < nsets; i++)
         files += sets[i].nf;
