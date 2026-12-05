@@ -171,3 +171,11 @@ a01e20 void fme_menu_xml(CPU *); fme_menu_xml(c);
 4913c9 { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_fix_reload_loop(CPU *, uint32_t, int, uint32_t); int r_ = fme_knvse_fix_reload_loop(c, rd32(R_ebp + 0xffffff90u), 1, rd32(R_ebp + 0xffffff94u)); c->esp = e_; if (r_ >= 0) R_eax = (R_eax & ~0xFFu) | (uint32_t)r_; }
 8bac17 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_fix_reload_anim_group(CPU *, uint32_t); fme_knvse_fix_reload_anim_group(c, rd32(R_ebp + 0xffffffe4u)); c->esp = e_; }
 8bacf1 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_fix_reload_anim_group(CPU *, uint32_t); fme_knvse_fix_reload_anim_group(c, rd32(R_ebp + 0xffffffc4u)); c->esp = e_; }
+# bFixRootMotionAfterMovement: Animation::Update, after it reads the last movement sequence's state (Animation at ebp-0x18c)
+4932cb { uint32_t e_ = c->esp; c->esp = R_esp; uint32_t fme_knvse_fix_root_motion(CPU *, uint32_t, uint32_t); R_eax = fme_knvse_fix_root_motion(c, rd32(R_ebp + 0xfffffe74u), R_eax); c->esp = e_; }
+# bFixAccumRootBlend: NiBlendAccumTransformInterpolator's AddInterpInfo (4 arguments) and RemoveInterpInfo (1), and
+# CalculateValue in its UpdateTransform (before and after the call)
+a392b0 { uint32_t r_; int fme_knvse_accum_add(CPU *, uint32_t, uint32_t *); if (fme_knvse_accum_add(c, R_ecx, &r_)) { R_eax = r_; R_esp += 20; return; } }
+a393c0 { int fme_knvse_accum_remove(CPU *, uint32_t); if (fme_knvse_accum_remove(c, R_ecx)) { R_esp += 8; return; } }
+a3a627 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_accum_calc_before(CPU *, uint32_t); fme_knvse_accum_calc_before(c, R_ecx); c->esp = e_; }
+a3a62c { void fme_knvse_accum_calc_after(uint32_t); fme_knvse_accum_calc_after(R_esi); }

@@ -13,8 +13,8 @@
 // conventions) and the game's own functions it calls. None of its code is copied or translated here. Some of its
 // engine fixes are written here at the game sites kNVSE patches ("engine fixes", at the end): bFixIdleStrafing,
 // bFixBlendAnimMultipliers, bFixLoopingReloads, bFixReloadStartAllowReloadTweak, bFixAimUpDownVariants,
-// bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority and
-// bFixEndKeyTimeShorterThanStopTime. The others, and its blend smoothing pipeline with the fixes built on it,
+// bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
+// bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement and bFixAccumRootBlend. The others, and its blend smoothing pipeline with the fixes built on it,
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -23,6 +23,7 @@
 // place of the game's. A KF is loaded once (ModelLoader::LoadKFModel) and attached to each actor's AnimData the first
 // time it plays there (AnimData::LoadAnimation); the group's entry in the actor's animation map is put back as it was,
 // so the game's own random picks never land on an override when its condition is false.
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2945,4 +2946,199 @@ static void fix_end_time(uint32_t seq) {
             if (k && rdsf(k) < end) wrsf(k, end);
         }
     }
+}
+
+// bFixRootMotionAfterMovement: Animation::Update (0x4932c6) drops all root motion while the last walk or run eases out
+// with no movement group playing, so a walk fading out alone doesn't slide the actor. That also drops the motion of
+// everything else: an attack started from a run loses the start of its lunge. When another animation that is playing
+// or easing in moves the root, the last movement sequence is answered as inactive there, so the motion is kept.
+// "Moves the root": its Bip01 track gets 16 units or more (on the ground) from where it starts, sampled at 32 times
+// with the interpolator's own Update (vtable +0x8c; result {translate, rotate, scale}, translate x -FLT_MAX: none).
+// Kept per sequence.
+#define NEG_FLT_MAX_BITS 0xff7fffffu
+typedef struct {
+    uint32_t seq, name;
+    float travel;
+} RootTravel;
+static RootTravel travels[512];
+static pthread_mutex_t travel_lock = PTHREAD_MUTEX_INITIALIZER;
+static float root_travel(uint32_t ad, uint32_t seq) {
+    uint32_t name = rds32(seq + 8), h = (seq >> 4) % 512;
+    pthread_mutex_lock(&travel_lock);
+    if (travels[h].seq == seq && travels[h].name == name) {
+        float t = travels[h].travel;
+        pthread_mutex_unlock(&travel_lock);
+        return t;
+    }
+    pthread_mutex_unlock(&travel_lock);
+    float travel = 0;
+    uint32_t root = rds32(ad + 0xc), block = root >= 0x10000 ? seq_block_named(seq, rds32(root + 8)) : 0;
+    uint32_t interp = block ? rds32(block) : 0;
+    if (interp >= 0x10000) {
+        if (!fx) fx = fme_api();
+        uint32_t update = rds32(rds32(interp) + 0x8c), v = gmalloc(0x20);
+        float begin = rdsf(seq + 0x2c), end = rdsf(seq + 0x30), sx = 0, sy = 0;
+        int have_start = 0;
+        for (int i = 0; i <= 32 && v; i++) {
+            float t = begin + (end - begin) * (float)i / 32.0f;
+            uint32_t tb;
+            memcpy(&tb, &t, 4);
+            wrs32(v, NEG_FLT_MAX_BITS);
+            uint32_t a[3] = {tb, root, v};
+            if (!(fx->call_this(update, interp, 3, a) & 0xff) || rds32(v) == NEG_FLT_MAX_BITS) continue;
+            float x = rdsf(v), y = rdsf(v + 4);
+            if (!have_start) {
+                sx = x, sy = y, have_start = 1;
+                continue;
+            }
+            float d = hypotf(x - sx, y - sy);
+            if (d > travel) travel = d;
+        }
+        if (v) gfree(v);
+        wrs32(interp + 8, NEG_FLT_MAX_BITS);   // its cached last time: shared by every copy of the KF
+    }
+    pthread_mutex_lock(&travel_lock);
+    travels[h] = (RootTravel){seq, name, travel};
+    pthread_mutex_unlock(&travel_lock);
+    return travel;
+}
+uint32_t fme_knvse_fix_root_motion(CPU *c, uint32_t ad, uint32_t state) {
+    (void)c;
+    if (!state || !ad || !FIX_ON("bFixRootMotionAfterMovement")) return state;
+    for (int i = 0; i < 8; i++) {
+        uint32_t s = rds32(ad + 0xe0 + 4 * i), st = s ? rds32(s + 0x44) : 0;
+        if (!s || (st != 1 && st != 2 && st != 5)) continue;   // animating, easing in, a transition's destination
+        unsigned g = SEQ_GROUP(s);
+        if (g == 0xffff || group_seq_type(g & 0xff) == 1) continue;   // not the movement section
+        float tr = root_travel(ad, s);
+        if (tr >= 16) {
+            static int n;
+            if (n++ < 10) fix_trace("RootMotionAfterMovement", "%s moves the root %.0f: motion kept", SEQ_NAME(s), tr);
+            return 0;
+        }
+    }
+    return state;
+}
+
+// bFixAccumRootBlend: Gamebryo's NiBlendAccumTransformInterpolator (the actor's root motion) drops a frame of motion
+// when a second animation joins a single one or one of two leaves, so the actor stutters at those switches. As
+// Gamebryo 2.3 does it: when one joins, the one playing keeps its last value, with the frame its deltas are measured in
+// set from the accumulated transform; when one leaves, the one left carries on from its last value, which the
+// accumulated transform takes out of itself; and an animation's first update gives no delta (invalid) instead of a
+// zero one, which counted at its weight and slowed the actor.
+// Layout: NiBlendInterpolator (array size +0xd, count +0xe, single index +0xf, items at +0x14, 0x18 each), then the
+// accumulated transform +0x30 (0x20: translate, rotate w x y z, scale; -FLT_MAX in a part's first float: none), the
+// accum items +0x50 {last time +0, last value +4, delta +0x24, reference frame 3x3 +0x44} (0x68 each), reset +0x54.
+// AddInterpInfo (0xa392b0, 4 arguments) and RemoveInterpInfo (0xa393c0, 1) are its own (its vtable's only entries
+// for them); the hooks run them and then adjust. HierApply (0xa38830) and HierInvert (0xa386a0) are the game's.
+#define ACC_ADD 0x00a392b0u
+#define ACC_REMOVE 0x00a393c0u
+#define QT_HIER_APPLY 0x00a38830u
+#define QT_HIER_INVERT 0x00a386a0u
+#define ACC_ITEM(b, i) (rds32((b) + 0x50) + 0x68u * (i))
+static int qt_part_valid(uint32_t qt, int part) {   // 0 translate, 1 rotate, 2 scale
+    static const uint32_t at[3] = {0, 0x10, 0x1c};   // translate x, rotate x, scale
+    return rds32(qt + at[part]) != NEG_FLT_MAX_BITS;
+}
+static int qt_invalid(uint32_t qt) {
+    return !qt_part_valid(qt, 0) && !qt_part_valid(qt, 1) && !qt_part_valid(qt, 2);
+}
+static __thread int acc_inside;
+typedef struct {
+    uint32_t w[0x24 / 4];   // last time + last value
+} AccLast;
+static void acc_save(uint32_t item, AccLast *s) {
+    for (int k = 0; k < 9; k++) s->w[k] = rds32(item + 4 * k);
+}
+static void acc_restore(uint32_t item, const AccLast *s) {
+    for (int k = 0; k < 9; k++) wrs32(item + 4 * k, s->w[k]);
+}
+int fme_knvse_accum_add(CPU *c, uint32_t blend, uint32_t *ret) {
+    if (acc_inside || !FIX_ON("bFixAccumRootBlend")) return 0;
+    if (!fx) fx = fme_api();
+    unsigned single = rds8(blend + 0xf);
+    int have = 0;
+    AccLast saved;
+    if (rds8(blend + 0xe) == 1 && single != 0xff && rds32(blend + 0x50) >= 0x10000 && !qt_invalid(blend + 0x30) &&
+        !qt_invalid(ACC_ITEM(blend, single) + 4)) {
+        acc_save(ACC_ITEM(blend, single), &saved);
+        have = 1;
+    }
+    uint32_t a[4] = {rds32(c->esp + 4), rds32(c->esp + 8), rds32(c->esp + 12), rds32(c->esp + 16)};
+    acc_inside = 1;
+    uint32_t r = fx->call_this(ACC_ADD, blend, 4, a);
+    acc_inside = 0;
+    *ret = r;
+    if (have && (r & 0xff) != 0xff && rds8(blend + 0xe) == 2) {
+        uint32_t item = ACC_ITEM(blend, single);
+        acc_restore(item, &saved);
+        // the reference frame: accumulated rotation times the inverse of the last one (identity where one is missing)
+        float aw = 1, ax = 0, ay = 0, az = 0, lw = 1, lx = 0, ly = 0, lz = 0;
+        if (qt_part_valid(blend + 0x30, 1))
+            aw = rdsf(blend + 0x3c), ax = rdsf(blend + 0x40), ay = rdsf(blend + 0x44), az = rdsf(blend + 0x48);
+        if (qt_part_valid(item + 4, 1)) {
+            float w = rdsf(item + 0x10), x = rdsf(item + 0x14), y = rdsf(item + 0x18), z = rdsf(item + 0x1c);
+            float n = w * w + x * x + y * y + z * z;
+            if (n > 1e-12f) lw = w / n, lx = -x / n, ly = -y / n, lz = -z / n;
+        }
+        float w = aw * lw - ax * lx - ay * ly - az * lz, x = aw * lx + ax * lw + ay * lz - az * ly;
+        float y = aw * ly - ax * lz + ay * lw + az * lx, z = aw * lz + ax * ly - ay * lx + az * lw;
+        float m[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                      2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                      2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)};
+        for (int k = 0; k < 9; k++) wrsf(item + 0x44 + 4 * k, m[k]);
+        static int n;
+        if (n++ < 5) fix_trace("AccumRootBlend", "%08X: second animation joined, the playing one keeps its last value (t %.3f)", blend, rdsf(item));
+    }
+    return 1;
+}
+int fme_knvse_accum_remove(CPU *c, uint32_t blend) {
+    if (acc_inside || !FIX_ON("bFixAccumRootBlend")) return 0;
+    if (!fx) fx = fme_api();
+    unsigned index = rds32(c->esp + 4) & 0xff, size = rds8(blend + 0xd), left = 0xff;
+    int have = 0;
+    AccLast saved;
+    if (rds8(blend + 0xe) == 2 && rds32(blend + 0x50) >= 0x10000 && !qt_invalid(blend + 0x30)) {
+        for (unsigned i = 0; i < size && left == 0xff; i++)
+            if (i != index && rds32(rds32(blend + 0x14) + 0x18 * i)) left = i;
+        if (left != 0xff && !qt_invalid(ACC_ITEM(blend, left) + 4)) {
+            acc_save(ACC_ITEM(blend, left), &saved);
+            have = 1;
+        }
+    }
+    uint32_t a[1] = {index};
+    acc_inside = 1;
+    fx->call_this(ACC_REMOVE, blend, 1, a);
+    acc_inside = 0;
+    if (have && rds8(blend + 0xe) == 1 && rds8(blend + 0xf) == left && rds8(blend + 0x54)) {
+        uint32_t item = ACC_ITEM(blend, left), buf = gmalloc(0x60);
+        acc_restore(item, &saved);
+        if (buf) {   // accumulated = accumulated.HierApply(last.HierInvert())
+            for (int k = 0; k < 8; k++) wrs32(buf + 4 * k, saved.w[1 + k]);
+            uint32_t inv = buf + 0x20, out = buf + 0x40;
+            fx->call_this(QT_HIER_INVERT, buf, 1, &inv);
+            uint32_t ha[2] = {out, inv};
+            fx->call_this(QT_HIER_APPLY, blend + 0x30, 2, ha);
+            for (int k = 0; k < 8; k++) wrs32(blend + 0x30 + 4 * k, rds32(out + 4 * k));
+            gfree(buf);
+        }
+        wrs8(blend + 0x54, 0);
+        static int n;
+        if (n++ < 5) fix_trace("AccumRootBlend", "%08X: one of two left, the other carries on from its last value", blend);
+    }
+    return 1;
+}
+// CalculateValue in UpdateTransform (0xa3a627, index on the stack, blend in esi): its first update's delta made invalid
+static __thread uint32_t calc_blend, calc_index;
+static __thread int calc_first;
+void fme_knvse_accum_calc_before(CPU *c, uint32_t blend) {
+    calc_blend = blend, calc_index = rds32(c->esp) & 0xff;
+    calc_first = blend && FIX_ON("bFixAccumRootBlend") && rds32(blend + 0x50) >= 0x10000 &&
+                 rds32(ACC_ITEM(blend, calc_index)) == NEG_FLT_MAX_BITS;
+}
+void fme_knvse_accum_calc_after(uint32_t blend) {
+    if (!calc_first || blend != calc_blend) return;
+    calc_first = 0;
+    uint32_t delta = ACC_ITEM(blend, calc_index) + 0x24;
+    for (int k = 0; k < 8; k++) wrs32(delta + 4 * k, NEG_FLT_MAX_BITS);   // translate, rotate, scale: all none
 }
