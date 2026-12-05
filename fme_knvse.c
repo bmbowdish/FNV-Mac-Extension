@@ -2607,6 +2607,76 @@ static int c_minus_one(const FMECall *c, double *r) {
     return 1;
 }
 
+static void fixed_string_set(uint32_t at, const char *text);
+// SetAnimTextKeys (fme_expr.c reads its arguments): the sequence's text keys become these, and the game reads them
+// again for its anim group (TESAnimGroup's key times, a:, prn:...) as it does when a KF loads. Not while it plays.
+int fme_knvse_set_text_keys(uint32_t ref, const char *path, int n, const float *t, const char *const *s, int pov) {
+    char p[600];
+    snprintf(p, sizeof p, "%s", path);
+    for (char *q = p; *q; q++)
+        if (*q == '/') *q = '\\';
+    uint32_t seq = 0;
+    if (ref && is_actor(ref)) {
+        seq = find_seq(ref, p, pov, NULL);
+        if (!seq) seq = actor_sequence(anim_data(ref, pov), p);
+    } else {
+        uint32_t kf = load_kf(p);
+        seq = kf ? kf_seq(kf) : 0;
+    }
+    if (!seq) {
+        fx->log("SetAnimTextKeys: animation not found: %s", p);
+        return 0;
+    }
+    if (rds32(seq + 0x44) != 0) {
+        fx->log("SetAnimTextKeys: %s is playing; text keys can only be set while it does not", p);
+        return 0;
+    }
+    uint32_t tk = rds32(seq + 0x20);
+    if (tk < 0x10000) return 0;
+    uint32_t arr = n ? fx->alloc(8u * (uint32_t)n) : 0;
+    if (n && !arr) return 0;
+    for (int i = 0; i < n; i++) {
+        wrsf(arr + 8u * i, t[i]);
+        wrs32(arr + 8u * i + 4, 0);
+        fixed_string_set(arr + 8u * i + 4, s[i]);
+    }
+    uint32_t old_n = rds32(tk + 0xc), old_arr = rds32(tk + 0x10), grp = rds32(seq + 0x74);
+    wrs32(tk + 0xc, (uint32_t)n);
+    wrs32(tk + 0x10, arr);
+    if (grp >= 0x10000) {
+        // the game makes the anim group from the sequence named for its group, as a KF has it when it loads
+        uint32_t info = 0x011977d8u + 0x24u * (rds16(grp + 0x10) & 0xff), gname = rds32(info);
+        uint32_t name = rds32(seq + 8);
+        if (name >= 0x10000) __atomic_fetch_add((uint32_t *)gp(name - 8), 1, __ATOMIC_SEQ_CST);
+        if (gname >= 0x10000) fixed_string_set(seq + 8, (const char *)gp(gname));
+        wrs32(seq + 0x74, 0);
+        uint32_t gs = gstrdup(p), a[2] = {seq, gs};
+        uint32_t ng = fx->call(0x005f3a20u, 2, a);   // TESAnimGroup::Init
+        gfree(gs);
+        uint32_t tmp = rds32(seq + 8);
+        wrs32(seq + 8, name);
+        if (tmp >= 0x10000 && tmp != name) __atomic_fetch_sub((uint32_t *)gp(tmp - 8), 1, __ATOMIC_SEQ_CST);
+        if (!ng) {   // the game refused the keys: as they were
+            wrs32(tk + 0xc, old_n);
+            wrs32(tk + 0x10, old_arr);
+            wrs32(seq + 0x74, grp);
+            fx->log("SetAnimTextKeys: the game could not read the text keys given for %s", p);
+            return 0;
+        }
+        wrs32(ng + 4, rds32(ng + 4) + 1);   // the sequence's reference; the old group keeps its own (others may hold it)
+        wrs32(seq + 0x74, ng);
+    }
+    pthread_mutex_lock(&key_lock);
+    const char *sn = SEQ_NAME(seq);
+    KeyInfo *ki = sn ? keys_named(sn, 0) : NULL;
+    if (ki) {
+        ki->has = -1;
+        ki->n = 0;
+    }
+    pthread_mutex_unlock(&key_lock);
+    return 1;
+}
+int fme_knvse_setanimtextkeys(const FMECall *c, double *r);   // fme_expr.c
 // ---- the table: kNVSE's commands as it registers them (opcode base 0x3920), with their parameter types ----
 // return: 0 number, 1 form, 2 string, 3 array. Parameters: hex bytes of the game's types, 0x80 for optional ones
 // (00 string, 01 integer, 02 float, 0a animation group, 3d any form).
@@ -2630,7 +2700,7 @@ static const struct {
     {"GetAnimationAttributes", "GetAnimAttrs", 3, 0, "00", c_getanimationattributes},
     {"GetAnimationsByAnimGroup", "GetAnimsByGroup", 3, 1, "0a81", c_getanimationsbyanimgroup},
     {"ForceFireWeapon", "", 0, 1, "", c_forcefireweapon},
-    {"SetAnimTextKeys", "", 0, 0, NULL, c_zero},   // NVSE expression arguments (arrays): fme_knvse_expr
+    {"SetAnimTextKeys", "", 0, 0, "", fme_knvse_setanimtextkeys},   // NVSE expression arguments (fme_expr.c)
     {"EraseCurrentAnimAction", "", 0, 1, "", c_erasecurrentanimaction},
     {"SetAnimCurrentTime", "", 0, 1, "0002", c_setanimcurrenttime},
     {"CopyAnimationsToForm", "", 0, 0, "3d3d", c_copyanimationstoform},
@@ -2698,7 +2768,10 @@ int fme_knvse_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p) 
     cmd->short_name = impl[i].alias;
     cmd->needs_ref = impl[i].ref;
     ret_of[op] = (uint8_t)impl[i].ret;
-    return 1;
+    return impl[i].fn == fme_knvse_setanimtextkeys ? 2 : 1;   // 2: its arguments are NVSE expressions
+}
+int fme_knvse_is_expr(uint16_t op) {
+    return op >= 0x3920 && op < 0x3920 + sizeof impl / sizeof impl[0] && impl[op - 0x3920u].fn == fme_knvse_setanimtextkeys;
 }
 int fme_knvse_has(const char *name) {
     for (size_t i = 0; i < sizeof impl / sizeof impl[0]; i++)

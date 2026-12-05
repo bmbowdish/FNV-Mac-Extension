@@ -3287,6 +3287,29 @@ static int c_createformlist(const FMECall *c, double *r) {
     }
     DONE;
 }
+// kNVSE's SetAnimTextKeys "path" [times] [values] [first person]: its arguments are NVSE expressions; the keys are
+// put on the sequence in fme_knvse.c
+int fme_knvse_set_text_keys(uint32_t ref, const char *path, int n, const float *t, const char *const *s, int pov);
+int fme_knvse_setanimtextkeys(const FMECall *c, double *r) {
+    ARGS(4, 0);
+    Arr *ta = na >= 3 ? arr_of(&a[1]) : NULL, *va = na >= 3 ? arr_of(&a[2]) : NULL;
+    if (!ta || !va || a[0].t != T_STR || ta->n != va->n || ta->n > 4096) {
+        if (ta && va && ta->n != va->n) fx->log("SetAnimTextKeys: text key times and values arrays must be the same size");
+        DONE;
+    }
+    int n = (int)ta->n;
+    float *t = calloc((size_t)n + 1, sizeof *t);
+    const char **sv = calloc((size_t)n + 1, sizeof *sv);
+    for (int i = 0; i < n; i++) {
+        t[i] = ta->el[i].v.type == V_NUM ? (float)ta->el[i].v.n : 0.0f;
+        sv[i] = va->el[i].v.type == V_STR && va->el[i].v.s ? va->el[i].v.s : "";
+    }
+    int pov = na >= 4 && a[3].t == T_NUM ? (int)a[3].n : -1;
+    *r = fme_knvse_set_text_keys(c->this_obj, a[0].s, n, t, sv, pov);
+    free(t);
+    free(sv);
+    DONE;
+}
 static int c_sv_trim(const FMECall *c, double *r) {   // sv_Trim stringVar: spaces taken off both ends, in place
     ARGS(1, 1);
     if (na && a[0].t == T_VAR && a[0].vt == 2) {

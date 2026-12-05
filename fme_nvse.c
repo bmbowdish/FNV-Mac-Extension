@@ -405,10 +405,11 @@ static FMEExecute impl_lookup(const char *name) {
         if (!strcmp(impl[k].name, name)) return impl[k].fn;
     return NULL;
 }
+int fme_knvse_is_expr(uint16_t op);   // fme_knvse.c
 int fme_nvse_kind(uint16_t op) {
     for (int i = 0; i < NVSE_NCMDS; i++)
         if (nvse_cmds[i].op == op) return nvse_cmds[i].kind;
-    return 0;
+    return fme_knvse_is_expr(op) ? 1 : 0;   // a plugin command whose arguments are expressions
 }
 int fme_nvse_kind_of(const char *name) {
     for (int i = 0; i < NVSE_NCMDS; i++)
@@ -500,9 +501,20 @@ static void add_plugin_stub(uint16_t op, const char *name, const char *owner) {
         }
         return;
     }
-    if (fx->register_command(&cmd) && cmd.nparams > 0) {
+    if (!fx->register_command(&cmd)) return;
+    uint32_t e = 0x21000000u + 40u * (uint32_t)(op - 0x1000);
+    if (impl == 2) {   // its arguments are NVSE expressions (a plugin's Cmd_Expression_Plugin_Parse)
+        uint32_t fme_expr_parser(uint16_t op);
+        wrs32(e + 0x1c, fme_expr_parser(op));
+        uint32_t p1 = gcalloc(1, 12);   // one parameter, so the game's compiler hands it its arguments
+        wrs32(p1, gstrdup("expression"));
+        wrs32(p1 + 4, 0);
+        wrs32(p1 + 8, 1);
+        wrs16(e + 0x12, 1);
+        wrs32(e + 0x14, p1);
+    } else if (cmd.nparams > 0) {
         uint32_t fme_args_parser(uint16_t op);
-        wrs32(0x21000000u + 40u * (uint32_t)(op - 0x1000) + 0x1c, fme_args_parser(op));
+        wrs32(e + 0x1c, fme_args_parser(op));
     }
 }
 
