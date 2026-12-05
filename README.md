@@ -30,8 +30,8 @@ extender load as they are. Mods are never modified.
   run `_start` / `_stop` clips, in the third person view; not NPCs' path arrivals) and `bAimTransitions` (the player's
   `aimis_start` / `aimis_stop` clips), `bFixWeaponParentSwitch` and `bEaseWeaponHolster`; and the `respectEndKey` /
   `respectTextKeys` text keys of first person KFs with `bFixWrongAKeyInRespectEndKeyAnim`, `bFixMissingPrnKey` and
-  `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE). Not done yet: its other engine fixes, additive animations,
-  KF files inside BSA archives, and its exports for other plugins. `SetAnimTextKeys` (NVSE array arguments), the bone
+  `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE). Additive animations (`SetAnimAdditive`,
+  `IsAnimAdditive`, `SetAnimAdditiveInterpsWeightMult`). Not done yet: its other engine fixes, KF files inside BSA archives, and its exports for other plugins. `SetAnimTextKeys` (NVSE array arguments), the bone
   priority commands (`GetAnimInterpPriority`, `SetAnimInterpPriority`, `CopyAnimPriorities`) and its idle and weapon commands (`ForcePlayIdle`, `ForceStopIdle`, `CreateIdleAnimForm`, `EjectWeapon`,
   `ForceFireWeapon`, `CanFireWeapon`, `EraseCurrentAnimAction`) work.
 - NVSE's script language: expressions (`let`, arrays, strings, `ForEach`), user-defined functions and lambdas, with

@@ -2444,11 +2444,9 @@ static int c_setanimsequencefrequencyalt(const FMECall *c, double *r) {
     if (s) wrsf(s + 0x28, a[1].f), *r = 1;
     return 1;
 }
-static int c_isanimadditive(const FMECall *c, double *r) {
-    (void)c;
-    *r = 0;   // additive animations aren't written yet
-    return 1;
-}
+static int c_isanimadditive(const FMECall *c, double *r);
+static int c_setanimadditive(const FMECall *c, double *r);
+static int c_setanimadditiveinterpsweightmult(const FMECall *c, double *r);
 // ---- the idle and weapon commands ----
 // the Animation a command's "player POV" argument names: 1 the player's third person, 2 the first person view, 0 (or
 // another actor) the one the actor shows
@@ -2735,7 +2733,7 @@ static const struct {
     {"GetAnimPathBySequenceType", "GetAnimPathByType", 2, 1, "0181", c_getanimpathbysequencetype},
     {"GetAnimHandType", "", 0, 1, "00", c_getanimhandtype},
     {"GetAnimTextKeyTime", "", 0, 1, "0000", c_getanimtextkeytime},
-    {"SetAnimAdditive", "", 0, 1, "0081808281", c_zero},
+    {"SetAnimAdditive", "", 0, 1, "0081808281", c_setanimadditive},
     {"ThisAnim", "", 2, 0, "", c_thisanim},
     {"ThisAnimDir", "", 2, 0, "", c_thisanimdir},
     {"GetAnimWeight", "", 0, 1, "00", c_getanimweight},
@@ -2743,7 +2741,7 @@ static const struct {
     {"GetActiveAnims", "", 3, 1, "81", c_getactiveanims},
     {"IsAnimAdditive", "", 0, 1, "00", c_isanimadditive},
     {"SetAnimCycleType", "", 0, 1, "000181", c_setanimcycletype},
-    {"SetAnimAdditiveInterpsWeightMult", "", 0, 1, "0000020181", c_zero},
+    {"SetAnimAdditiveInterpsWeightMult", "", 0, 1, "0000020181", c_setanimadditiveinterpsweightmult},
     {"GetAnimMovementSpeedMult", "", 0, 1, "", c_getanimmovementspeedmult},
     {"CloneAnimation", "", 0, 1, "", c_does_nothing},   // kNVSE's does nothing either
     {"PlayAnimSequenceEx", "", 0, 1, "00808182", c_playanimsequenceex},
@@ -5507,4 +5505,261 @@ static void jam_frame(void) {
             jam_release_timer(actor);
         }
     }
+}
+
+// ---- additive animations (SetAnimAdditive): a sequence made additive no longer takes its share of each bone's blend;
+// what it adds is its own pose's difference from a reference pose (a time of another animation, by default the
+// actor's idle), put on top of the blended pose, by the sequence's weight and ease, and by a weight per bone
+// (SetAnimAdditiveInterpsWeightMult). Unless it ignores priorities, a bone takes it only where nothing of a higher
+// priority plays.
+#define NADD 16
+#define NADDB 160
+typedef struct {
+    uint32_t interp;
+    float t[3], r[4], s;   // the reference pose (an invalid component: -INFINITY)
+    float mult;
+} AddBone;
+typedef struct {
+    uint32_t seq;
+    int ignore_prio, n;
+    AddBone b[NADDB];
+} Additive;
+static Additive adds[NADD];
+static int nadd;
+static pthread_mutex_t add_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread struct {
+    uint32_t b;
+    int n;
+    uint8_t idx[8];
+    float spin[8];
+    AddBone bone[8];
+} add_out;
+static __thread uint32_t add_scratch;   // a NiQuatTransform in guest memory, per thread
+
+static Additive *add_of_seq(uint32_t seq) {
+    for (int i = 0; i < nadd; i++)
+        if (adds[i].seq == seq) return &adds[i];
+    return NULL;
+}
+static AddBone *add_bone(uint32_t interp, int *ignore) {   // with add_lock held
+    for (int i = 0; i < nadd; i++)
+        for (int k = 0; k < adds[i].n; k++)
+            if (adds[i].b[k].interp == interp) {
+                *ignore = adds[i].ignore_prio;
+                return &adds[i].b[k];
+            }
+    return NULL;
+}
+// an interpolator's value at a time (NiInterpolator::Update, vtable +0x8c), into add_scratch: 0 when it has none
+static int interp_value(uint32_t interp, float t, uint32_t target, float *T, float *R, float *S) {
+    if (!add_scratch) add_scratch = fx->alloc(0x20);
+    if (!add_scratch || !interp) return 0;
+    for (int i = 0; i < 8; i++)
+        wrsf(add_scratch + 4 * i, -INFINITY);
+    uint32_t a[3];
+    memcpy(&a[0], &t, 4);
+    a[1] = target, a[2] = add_scratch;
+    if (!(fx->call_this(rds32(rds32(interp) + 0x8c), interp, 3, a) & 0xff)) return 0;
+    for (int i = 0; i < 3; i++)
+        T[i] = rdsf(add_scratch + 4 * i);
+    for (int i = 0; i < 4; i++)
+        R[i] = rdsf(add_scratch + 0xc + 4 * i);
+    *S = rdsf(add_scratch + 0x1c);
+    return 1;
+}
+// before a blend's update: its additive items are taken out of the blend (their ease, as bFixWeaponParentSwitch does)
+void fme_knvse_add_pre(uint32_t b) {
+    add_out.b = 0, add_out.n = 0;
+    if (!nadd) return;
+    unsigned size = BL_SIZE(b);
+    if (size > 64 || BL_COUNT(b) < 2) return;
+    pthread_mutex_lock(&add_lock);
+    int top = -128;   // the highest priority among the others that play
+    for (unsigned i = 0; i < size; i++) {
+        uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+        int ig;
+        if (!interp || rdsf(it + 4) <= 0 || rdsf(it + 0x10) <= 0 || add_bone(interp, &ig)) continue;
+        int p = (int8_t)rds8(it + 0xc);
+        if (p > top) top = p;
+    }
+    for (unsigned i = 0; i < size && add_out.n < 8; i++) {
+        uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+        int ig = 0;
+        AddBone *ab = interp ? add_bone(interp, &ig) : NULL;
+        if (!ab) continue;
+        float spin = rdsf(it + 0x10);
+        int applies = ig || (int8_t)rds8(it + 0xc) >= top;
+        add_out.idx[add_out.n] = (uint8_t)i;
+        add_out.spin[add_out.n] = spin;
+        add_out.bone[add_out.n] = *ab;
+        if (!applies) add_out.bone[add_out.n].mult = 0;
+        add_out.n++;
+        wrsf(it + 0x10, 0);
+    }
+    pthread_mutex_unlock(&add_lock);
+    if (add_out.n) {
+        add_out.b = b;
+        wrs8(b + 0xc, rds8(b + 0xc) | 0x10);   // normalized weights to be worked out again
+    }
+}
+// after it: their ease back, and what they add put on the blended value; 1 when the value was written
+int fme_knvse_add_post(uint32_t b, uint32_t target, uint32_t value, float time, int ok) {
+    if (add_out.b != b || !add_out.n) return -1;
+    int n = add_out.n, wrote = -1;
+    float dmax = 0;
+    add_out.b = 0, add_out.n = 0;
+    for (int i = 0; i < n; i++)
+        wrsf(BL_ITEM(b, add_out.idx[i]) + 0x10, add_out.spin[i]);
+    wrs8(b + 0xc, rds8(b + 0xc) | 0x10);
+    if (!value || !ok) return -1;
+    int mc = rds8(b + 0xc) & 1;
+    float T[3], R[4], S = rdsf(value + 0x1c);
+    for (int k = 0; k < 3; k++)
+        T[k] = rdsf(value + 4 * k);
+    for (int k = 0; k < 4; k++)
+        R[k] = rdsf(value + 0xc + 4 * k);
+    for (int i = 0; i < n; i++) {
+        AddBone *ab = &add_out.bone[i];
+        uint32_t it = BL_ITEM(b, add_out.idx[i]);
+        float w = rdsf(it + 4) * add_out.spin[i] * ab->mult;
+        if (!(w > 0)) continue;
+        if (w > 1) w = 1;
+        float at[3], ar[4], as;
+        if (!interp_value(ab->interp, mc ? rdsf(it + 0x14) : time, target, at, ar, &as)) continue;
+        if (T[0] != -INFINITY && at[0] != -INFINITY && ab->t[0] != -INFINITY)
+            for (int k = 0; k < 3; k++)
+                T[k] += (at[k] - ab->t[k]) * w;
+        if (R[1] != -INFINITY && ar[1] != -INFINITY && ab->r[1] != -INFINITY) {
+            float inv[4] = {ab->r[0], -ab->r[1], -ab->r[2], -ab->r[3]}, d[4], part[4], o[4];
+            qnorm(inv);
+            qnorm(ar);
+            qmul(inv, ar, d);   // the reference to the additive pose
+            if (d[0] < 0)
+                for (int k = 0; k < 4; k++)
+                    d[k] = -d[k];
+            float th = acosf(d[0] > 1 ? 1 : d[0]), sv = sinf(th);
+            part[0] = cosf(w * th);
+            for (int k = 1; k < 4; k++)
+                part[k] = sv > 1e-6f ? d[k] / sv * sinf(w * th) : 0;
+            qmul(R, part, o);
+            qnorm(o);
+            memcpy(R, o, sizeof R);
+        }
+        if (S != -INFINITY && as != -INFINITY && ab->s != -INFINITY && ab->s > 0) S *= 1 + (as / ab->s - 1) * w;
+        wrote = 1;
+        if (at[0] != -INFINITY && ab->t[0] != -INFINITY)
+            dmax = fmaxf(dmax, w * sqrtf((at[0] - ab->t[0]) * (at[0] - ab->t[0]) + (at[1] - ab->t[1]) * (at[1] - ab->t[1]) + (at[2] - ab->t[2]) * (at[2] - ab->t[2])));
+    }
+    if (wrote > 0) {
+        for (int k = 0; k < 3; k++)
+            wrsf(value + 4 * k, T[k]);
+        for (int k = 0; k < 4; k++)
+            wrsf(value + 0xc + 4 * k, R[k]);
+        wrsf(value + 0x1c, S);
+        static int tr;
+        if (tr++ < 5) fix_trace("Additive", "bone %08X: %d additive item(s) put on its blend (moves it %.2f; rotation %.3f %.3f %.3f %.3f)", target, n, dmax, R[0], R[1], R[2], R[3]);
+    }
+    return wrote;
+}
+
+// SetAnimAdditive path [first person] [reference path] [reference time] [ignore priorities]
+static int c_setanimadditive(const FMECall *c, double *r) {
+    ARGS(5);
+    char p[600], rp[600];
+    arg_path(&a[0], p, sizeof p);
+    rp[0] = 0;
+    if (HAS(2)) arg_path(&a[2], rp, sizeof rp);
+    uint32_t actor = c->this_obj;
+    if (!p[0] || !is_actor(actor)) return 1;
+    int fp = opt_int(&a[1], -1);
+    if (fp < 0) fp = actor == player() && player_in_1st();
+    uint32_t ad = anim_data(actor, fp);
+    if (!ad) return 1;
+    uint32_t seq = actor_sequence(ad, p), ref = rp[0] ? actor_sequence(ad, rp) : 0;
+    if (!rp[0]) {
+        groups_init();
+        uint32_t q[4] = {0, weapon_info(actor), 0, ad};   // the idle of the weapon in hand
+        ref = group_sequence(ad, fx->call_this(FNV_ANIM_ACTOR_GROUP, actor, 4, q) & 0xffff);
+        if (!ref) ref = group_sequence(ad, 0);
+    }
+    if (!seq || !ref) return 1;
+    float rt = HAS(3) ? a[3].f : 0.0f;
+    uint32_t n = SEQ_NBLOCKS(seq);
+    if (n > 1024 || rds32(seq + 0x14) < 0x10000 || rds32(seq + 0x18) < 0x10000) return 1;
+    pthread_mutex_lock(&add_lock);
+    Additive *ad_ = add_of_seq(seq);
+    if (!ad_ && nadd < NADD) ad_ = &adds[nadd], memset(ad_, 0, sizeof *ad_), ad_->seq = seq;
+    pthread_mutex_unlock(&add_lock);
+    if (!ad_) return 1;
+    Additive tmp = {.seq = seq, .ignore_prio = HAS(4) && a[4].u != 0};
+    for (uint32_t i = 0; i < n && tmp.n < NADDB; i++) {
+        uint32_t blk = SEQ_BLOCK(seq, i), interp = rds32(blk), tag = SEQ_TAG_NAME(seq, i);
+        if (!interp || tag < 0x10000) continue;
+        uint32_t rb = block_by_text(ref, (const char *)gp(tag));
+        AddBone ab = {.interp = interp, .mult = 1};
+        if (!rb || !interp_value(rds32(rb), rt, 0, ab.t, ab.r, &ab.s)) continue;   // a bone the reference doesn't move
+        for (int k = 0; k < ad_->n; k++)
+            if (ad_->b[k].interp == interp) ab.mult = ad_->b[k].mult;   // made additive again: its weights stay
+        tmp.b[tmp.n++] = ab;
+    }
+    pthread_mutex_lock(&add_lock);
+    *ad_ = tmp;
+    if (ad_ == &adds[nadd]) nadd++;
+    pthread_mutex_unlock(&add_lock);
+    fix_trace("Additive", "%s is additive over %s at %.2f: %d bones", p, SEQ_NAME(ref), rt, tmp.n);
+    *r = 1;
+    return 1;
+}
+// IsAnimAdditive path
+static int c_isanimadditive(const FMECall *c, double *r) {
+    ARGS(1);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t s = is_actor(c->this_obj) ? find_seq(c->this_obj, p, -1, NULL) : 0;
+    pthread_mutex_lock(&add_lock);
+    *r = s && add_of_seq(s);
+    pthread_mutex_unlock(&add_lock);
+    return 1;
+}
+// SetAnimAdditiveInterpsWeightMult path bone weight recursive [first person]: the bone (and with recursive, the bones
+// under it) take that share of what the additive animation adds
+static void add_mult_node(Additive *ad_, uint32_t seq, uint32_t node, float w, int rec, int depth) {
+    uint32_t nm = rds32(node + 8);
+    if (nm >= 0x10000) {
+        uint32_t blk = block_by_text(seq, (const char *)gp(nm)), interp = blk ? rds32(blk) : 0;
+        for (int k = 0; interp && k < ad_->n; k++)
+            if (ad_->b[k].interp == interp) ad_->b[k].mult = w;
+    }
+    if (!rec || depth > 64 || !fx->call_this(rds32(rds32(node) + 0xc), node, 0, NULL)) return;   // GetAsNiNode
+    // NiNode children: NiTArray at +0x9c {vtable, data +4, capacity +8, size +0xa}
+    uint32_t data = rds32(node + 0xa0);
+    unsigned cap = rds16(node + 0xa4);
+    if (data < 0x10000 || cap > 512) return;
+    for (unsigned i = 0; i < cap; i++) {
+        uint32_t ch = rds32(data + 4 * i);
+        if (ch >= 0x10000) add_mult_node(ad_, seq, ch, w, rec, depth + 1);
+    }
+}
+static int c_setanimadditiveinterpsweightmult(const FMECall *c, double *r) {
+    ARGS(5);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    uint32_t actor = c->this_obj;
+    if (!is_actor(actor)) return 1;
+    int fp = opt_int(&a[4], -1);
+    if (fp < 0) fp = actor == player() && player_in_1st();
+    uint32_t ad = anim_data(actor, fp), seq = ad ? actor_sequence(ad, p) : 0, root = ad ? rds32(ad + 0xc) : 0;   // Bip01
+    if (!seq || root < 0x10000) return 1;
+    uint32_t slot = gcalloc(1, 4);   // GetObjectByName takes a NiFixedString&
+    fixed_string_set(slot, a[1].s);
+    uint32_t bone = rds32(slot) ? fx->call_this(rds32(rds32(root) + 0x9c), root, 1, &slot) : 0, h = rds32(slot);
+    if (h >= 0x10000) __atomic_fetch_sub((uint32_t *)gp(h - 8), 1, __ATOMIC_SEQ_CST);
+    gfree(slot);
+    if (!bone) return 1;
+    pthread_mutex_lock(&add_lock);
+    Additive *ad_ = add_of_seq(seq);
+    if (ad_) add_mult_node(ad_, seq, bone, a[2].f, a[3].u != 0, 0);
+    pthread_mutex_unlock(&add_lock);
+    *r = ad_ != NULL;
+    return 1;
 }
