@@ -16,7 +16,8 @@
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
 // bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, bFixNPCLoopingReloads, and its blend smoothing (bBlendSmoothing,
-// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose and bFixSpineBlendBug. The others
+// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose, bFixSpineBlendBug and
+// bFixOverlappingBlends. The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -3454,11 +3455,140 @@ static int interp_noblend(uint32_t interp) {
     pthread_mutex_unlock(&noblend_lock);
     return r;
 }
+// the sequence each interpolator was last attached for (AttachInterpolators), for bFixOverlappingBlends
+#define NSEQMAP 65536u
+static uint32_t (*seq_map)[2];
+static pthread_mutex_t seq_map_lock = PTHREAD_MUTEX_INITIALIZER;
+static void seq_map_set(uint32_t interp, uint32_t seq) {
+    pthread_mutex_lock(&seq_map_lock);
+    if (!seq_map) seq_map = calloc(NSEQMAP, sizeof *seq_map);
+    if (seq_map) {
+        unsigned h = ((interp >> 3) * 0x9e3779b1u) >> 16, k;
+        for (k = 0; k < 8 && seq_map[(h + k) % NSEQMAP][0] && seq_map[(h + k) % NSEQMAP][0] != interp; k++) {}
+        if (k == 8) k = 0;   // full here: the first one goes
+        seq_map[(h + k) % NSEQMAP][0] = interp, seq_map[(h + k) % NSEQMAP][1] = seq;
+    }
+    pthread_mutex_unlock(&seq_map_lock);
+}
+static uint32_t seq_map_get(uint32_t interp) {
+    uint32_t r = 0;
+    pthread_mutex_lock(&seq_map_lock);
+    if (seq_map) {
+        unsigned h = ((interp >> 3) * 0x9e3779b1u) >> 16;
+        for (unsigned k = 0; k < 8 && !r; k++)
+            if (seq_map[(h + k) % NSEQMAP][0] == interp) r = seq_map[(h + k) % NSEQMAP][1];
+    }
+    pthread_mutex_unlock(&seq_map_lock);
+    return r;
+}
+// bFixOverlappingBlends (with blend smoothing): Gamebryo blends only a bone's two highest priorities, so when two
+// switches between animations overlap on a bone (the weapon section cross-fading while the body's does), the weights
+// swing between them far from what either switch alone would give. Here each switch (the sequences of one manager whose
+// ease began at the same time) is taken as a choice between its two ends, made with the share its own blend has
+// reached; each combination of ends blends as the game would blend animations that aren't easing (the highest priority,
+// by weight), and the bone gets the mix of all combinations. Our own formulation of what kNVSE's fix aims at.
+typedef struct {
+    uint32_t owner, start;
+    float from, to;
+    int pfrom, pto, has_from, has_to, relevant;
+    unsigned bit;
+    float progress;
+} Switch;
+static float ease_share(float s) {   // the higher priority's share easing in over a lower one at full weight
+    float d = s * s + 1 - s;
+    return d > 0 ? s * s / d : 0;
+}
+static int overlap_weights(uint32_t b, const uint32_t *at, int n) {
+    if (!FIX_ON("bFixOverlappingBlends") || n < 3) return 0;
+    int easing = 0;
+    for (int i = 0; i < n; i++)
+        if (!item_fading(at[i]) && rdsf(at[i] + 4) > 0 && rdsf(at[i] + 0x10) < 1) easing++;
+    if (easing < 2) return 0;
+    int role[MAX_BITEMS], sw[MAX_BITEMS], nsw = 0, steady = 0, steady_p = 0;   // role: 0 none, 1 steady, 2 from, 3 to
+    Switch S[MAX_BITEMS];
+    for (int i = 0; i < n; i++) {
+        uint32_t it = at[i], interp = rds32(it);
+        role[i] = 0, sw[i] = -1;
+        if (item_fading(it)) continue;
+        int p = (int8_t)rds8(it + 0xc);
+        uint32_t seq = seq_map_get(interp);
+        if (!seq) return 0;
+        uint32_t st = SEQ_STATE(seq);
+        if (st != 2 && st != 3) {
+            role[i] = 1;
+            if (rdsf(it + 4) > 0 && (!steady || p > steady_p)) steady = 1, steady_p = p;
+            continue;
+        }
+        uint32_t owner = rds32(seq + 0x40), start = rds32(seq + 0x4c);
+        if (start == NEG_FLT_MAX_BITS) return 0;   // not yet under way
+        int k;
+        for (k = 0; k < nsw && !(S[k].owner == owner && S[k].start == start); k++) {}
+        if (k == nsw) memset(&S[nsw], 0, sizeof S[0]), S[nsw].owner = owner, S[nsw].start = start, nsw++;
+        int to = st == 2;
+        role[i] = to ? 3 : 2, sw[i] = k;
+        float spin = rdsf(it + 0x10);
+        if (to) {
+            if (!S[k].has_to || spin > S[k].to) S[k].to = spin;
+            if (!S[k].has_to || p > S[k].pto) S[k].pto = p;
+            S[k].has_to = 1;
+        } else {
+            if (!S[k].has_from || spin > S[k].from) S[k].from = spin;
+            if (!S[k].has_from || p > S[k].pfrom) S[k].pfrom = p;
+            S[k].has_from = 1;
+        }
+    }
+    for (int i = 0; i < n; i++)   // a switch below the highest animation that isn't easing never shows
+        if (sw[i] >= 0 && rdsf(at[i] + 4) > 0 && (!steady || (int8_t)rds8(at[i] + 0xc) >= steady_p)) S[sw[i]].relevant = 1;
+    int nrel = 0;
+    for (int k = 0; k < nsw; k++) {
+        if (!S[k].relevant) continue;
+        if (nrel == 4) return 0;
+        S[k].bit = 1u << nrel++;
+        Switch *x = &S[k];
+        if (x->has_from && x->has_to && x->pfrom == x->pto) x->progress = x->from + x->to > 0 ? x->to / (x->from + x->to) : 0;
+        else if (!x->has_from) x->progress = ease_share(x->to);
+        else if (!x->has_to) x->progress = 1 - ease_share(x->from);
+        else {
+            float hi = x->pto > x->pfrom ? x->to : x->from, lo = x->pto > x->pfrom ? x->from : x->to;
+            float sh = hi * hi + lo * lo > 0 ? hi * hi / (hi * hi + lo * lo) : 0;
+            x->progress = x->pto > x->pfrom ? sh : 1 - sh;
+        }
+    }
+    if (nrel < 2) return 0;
+    float w[MAX_BITEMS] = {0}, total = 0;
+    for (unsigned ends = 0; ends < (1u << nrel); ends++) {
+        float share = 1;
+        for (int k = 0; k < nsw; k++)
+            if (S[k].relevant) share *= (ends & S[k].bit) ? S[k].progress : 1 - S[k].progress;
+        if (share <= 0) continue;
+        int present[MAX_BITEMS], any = 0, top = 0;
+        for (int i = 0; i < n; i++) {
+            present[i] = rdsf(at[i] + 4) > 0 &&
+                         (role[i] == 1 || (role[i] >= 2 && S[sw[i]].relevant && (role[i] == 3) == ((ends & S[sw[i]].bit) != 0)));
+            int p = (int8_t)rds8(at[i] + 0xc);
+            if (present[i] && (!any || p > top)) top = p, any = 1;
+        }
+        if (!any) continue;
+        float sum = 0;
+        for (int i = 0; i < n; i++)
+            if (present[i] && (int8_t)rds8(at[i] + 0xc) == top) sum += rdsf(at[i] + 4);
+        if (sum <= 0) continue;
+        for (int i = 0; i < n; i++)
+            if (present[i] && (int8_t)rds8(at[i] + 0xc) == top) w[i] += share * rdsf(at[i] + 4) / sum;
+        total += share;
+    }
+    if (total <= 0) return 0;
+    for (int i = 0; i < n; i++) wrsf(at[i] + 8, w[i] / total);
+    static int cnt;
+    if (cnt++ < 10) fix_trace("OverlappingBlends", "blend %08X: %d switches over %d items", b, nrel, n);
+    return 1;
+}
 // NiControllerSequence::AttachInterpolators, before each AddInterpInfo (0xa30948): an interpolator still fading in this
 // blend from an earlier detach leaves it first, so it isn't in it twice. Its smoothing state stays.
 void fme_knvse_blend_attach(uint32_t b, uint32_t interp, uint32_t seq) {
     if (!is_xform_blend(b) || !interp) return;
     if (!fx) fx = fme_api();
+    if (seq) seq_map_set(interp, seq);
     for (unsigned i = 0; i < BL_SIZE(b); i++) {
         uint32_t it = BL_ITEM(b, i);
         if (rds32(it) == interp && item_fading(it)) {
@@ -3577,6 +3707,7 @@ void fme_knvse_blend_smooth(uint32_t b, float time) {
         }
         at[n] = it, now[n++] = x;
     }
+    overlap_weights(b, at, n);
     int changed = sig != r->sig;
     r->sig = sig;
     __atomic_add_fetch(&blend_stats[2], 1, __ATOMIC_RELAXED);
