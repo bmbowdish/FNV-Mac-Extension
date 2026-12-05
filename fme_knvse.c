@@ -15,8 +15,8 @@
 // bFixBlendAnimMultipliers, bFixLoopingReloads, bFixReloadStartAllowReloadTweak, bFixAimUpDownVariants,
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
-// bFixAttackISTransition (the player's), and its blend smoothing (bBlendSmoothing, fBlendSmoothness, the noBlendSmoothing
-// and noBlend text keys). The others, the fixes built on the smoothing,
+// bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, and its blend smoothing (bBlendSmoothing,
+// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose. The others,
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -2877,8 +2877,9 @@ static void fix_same_priority(uint32_t src, uint32_t dest, uint32_t idle) {
 // paths jump to the instructions after these calls too, so a record is taken back only by the return from its own call
 // (same call site, the stack as the call left it: its three arguments popped).
 typedef struct {
-    uint32_t ad, current, dest, esp, site;
+    uint32_t ad, current, dest, esp, site, current_state, dest_state;
 } Start;
+static void fix_gait_switch(const Start *s);
 static __thread Start starts[8];
 static __thread int nstarts;
 void fme_knvse_start_before(CPU *c, uint32_t ad, uint32_t site) {
@@ -2889,12 +2890,15 @@ void fme_knvse_start_before(CPU *c, uint32_t ad, uint32_t site) {
         t = g == 0xffff ? -1 : group_seq_type(g & 0xff);
     }
     if (nstarts >= 8) return;
-    starts[nstarts++] = (Start){ad, ad && t >= 0 && t < 8 ? rds32(ad + 0xe0 + 4 * t) : 0, rds32(c->esp), c->esp, site};
+    uint32_t cur = ad && t >= 0 && t < 8 ? rds32(ad + 0xe0 + 4 * t) : 0;
+    starts[nstarts++] = (Start){ad, cur, dest, c->esp, site, cur ? rds32(cur + 0x44) : 0, dest ? rds32(dest + 0x44) : 0};
 }
 void fme_knvse_start_after(CPU *c, uint32_t site) {
     if (nstarts <= 0 || starts[nstarts - 1].site != site || starts[nstarts - 1].esp + 12 != c->esp) return;
     Start s = starts[--nstarts];
-    if (!s.ad || !s.current || !s.dest || s.current == s.dest || !FIX_ON("bFixBlendSamePriority")) return;
+    if (!s.ad || !s.current || !s.dest || s.current == s.dest) return;
+    fix_gait_switch(&s);
+    if (!FIX_ON("bFixBlendSamePriority")) return;
     uint32_t idle = rds32(s.ad + 0xe0);
     unsigned g = SEQ_GROUP(s.dest);
     if (!idle || rds32(idle + 0x44) != 1 || g == 0xffff || group_seq_type(g & 0xff) != 4) return;   // idle animating, weapon section
@@ -3611,4 +3615,166 @@ void fme_knvse_blend_smooth(uint32_t b, float time) {
         static int cnt;
         if (cnt++ < 20) fix_trace("BlendSmoothing", "blend %08X: %d items, %.2f of the weight jumped", b, n, moved);
     }
+}
+
+// ---- bFixGaitSwitch / bFixMovementMorphKeys: a new walk or run (another direction, speed, stance or weapon) starts at
+// its first frame while the old one cross-fades out wherever it was, so for the blend the legs are mid-stride in two
+// different steps. The game lines the two up itself (a morph) only when both animate the same bones and their first
+// m: keys match, which few pairs do. After the game's own start (the four TransitionToSequence calls), a gait started
+// from nothing over a playing gait begins at the matching point instead: between the same m: text keys when both have
+// the same set (bFixMovementMorphKeys), else at the same share of its cycle (bFixGaitSwitch; our own simpler match:
+// kNVSE compares the feet). Start and stop animations (_start / _stop) still begin at their start.
+static int gait_group(uint32_t seq) {
+    static int fwd = -2, fast_r;
+    if (fwd == -2) groups_init(), fwd = group_named("Forward"), fast_r = group_named("FastRight");
+    unsigned g = SEQ_GROUP(seq);
+    if (fwd < 0 || g == 0xffff || (int)(g & 0xff) < fwd || (int)(g & 0xff) > fast_r) return 0;
+    const char *n = SEQ_NAME(seq);
+    return !(n && (strcasestr(n, "_start") || strcasestr(n, "_stop")));
+}
+// a sequence's m: text keys, by time (up to 16): each line of a text key on its own, trimmed
+typedef char MorphKey[24];
+static int morph_keys(uint32_t seq, float *t, MorphKey *txt) {
+    uint32_t arr;
+    int n = kf_keys(seq, &arr), m = 0;
+    for (int i = 0; i < n && m < 16; i++) {
+        const char *x = gp(rds32(arr + 8 * i + 4));
+        while (x && *x && m < 16) {
+            size_t len = strcspn(x, "\r\n");
+            const char *l = x;
+            x += len;
+            x += strspn(x, "\r\n");
+            while (len && (*l == ' ' || *l == '\t')) l++, len--;
+            while (len && (l[len - 1] == ' ' || l[len - 1] == '\t')) len--;
+            if (len < 2 || len >= sizeof txt[0] || strncasecmp(l, "m:", 2)) continue;
+            memcpy(txt[m], l, len), txt[m][len] = 0;
+            t[m++] = rdsf(arr + 8 * i);
+        }
+    }
+    for (int i = 1; i < m; i++)   // sorted by time
+        for (int j = i; j > 0 && t[j] < t[j - 1]; j--) {
+            float ft = t[j];
+            MorphKey k;
+            memcpy(k, txt[j], sizeof k);
+            t[j] = t[j - 1], memcpy(txt[j], txt[j - 1], sizeof k);
+            t[j - 1] = ft, memcpy(txt[j - 1], k, sizeof k);
+        }
+    return m;
+}
+// where `to` is at the point `from` is at time tf, between their shared m: keys; < -1e29 when they don't share them
+static float morph_frame(uint32_t from, float tf, uint32_t to) {
+    float a[16], b[16];
+    MorphKey ka[16], kb[16];
+    int na = morph_keys(from, a, ka), nb = morph_keys(to, b, kb);
+    if (na < 1 || na != nb) return -1e30f;
+    int map[16];
+    for (int i = 0; i < na; i++) {   // the same texts, each once
+        map[i] = -1;
+        for (int j = 0; j < nb; j++)
+            if (!strcmp(ka[i], kb[j])) map[i] = j;
+        if (map[i] < 0) return -1e30f;
+    }
+    float ba = rdsf(from + 0x2c), ea = rdsf(from + 0x30), bb = rdsf(to + 0x2c), eb = rdsf(to + 0x30);
+    float la = ea - ba, lb = eb - bb;
+    if (la <= 0 || lb <= 0) return -1e30f;
+    int i = na - 1;   // the last key at or before tf, cyclically
+    for (int k = 0; k < na; k++)
+        if (a[k] <= tf) i = k;
+    int i2 = (i + 1) % na;
+    float a0 = a[i], a1 = a[i2] + (i2 <= i ? la : 0), t = tf < a0 ? tf + la : tf;
+    float b0 = b[map[i]], b1 = b[map[i2]];
+    if (b1 <= b0) b1 += lb;
+    float f = a1 > a0 ? (t - a0) / (a1 - a0) : 0, r = b0 + f * (b1 - b0);
+    while (r >= eb) r -= lb;
+    return r;
+}
+static void fix_gait_switch(const Start *s) {
+    int morph = FIX_ON("bFixMovementMorphKeys"), gait = FIX_ON("bFixGaitSwitch");
+    if (!morph && !gait) return;
+    uint32_t src = s->current, dst = s->dest;
+    if (s->dest_state != 0 || (s->current_state != 1 && s->current_state != 2) || rds32(dst + 0x44) != 2) return;
+    if (!gait_group(src) || !gait_group(dst) || rds32(src + 0x24) != 0 || rds32(dst + 0x24) != 0) return;   // both loop
+    if (kf_no_fix(dst)) return;
+    float ts = rdsf(src + 0x3c), bs = rdsf(src + 0x2c), es = rdsf(src + 0x30), bd = rdsf(dst + 0x2c), ed = rdsf(dst + 0x30);
+    if (es <= bs || ed <= bd || ts < bs || ts > es) return;
+    float frame = morph ? morph_frame(src, ts, dst) : -1e30f;
+    const char *how = "m: keys";
+    if (frame < -1e29f) {
+        if (!gait) return;
+        frame = bd + (ts - bs) / (es - bs) * (ed - bd), how = "step";
+    }
+    float freq = rdsf(dst + 0x28), t = rdsf(s->ad + 0xd0);
+    wrsf(dst + 0x48, (freq > 0 ? frame / freq : frame) - t);
+    static int n;
+    if (n++ < 20)
+        fix_trace(how[0] == 'm' ? "MovementMorphKeys" : "GaitSwitch", "%s at %.2f -> %s at %.2f (%s)", SEQ_NAME(src), ts,
+                  SEQ_NAME(dst), frame, how);
+}
+
+// ---- bFixBlendFromPose: when the game cuts a section's animation off at once (AnimData::ClearGroup with no blend time)
+// and starts the next, it blends to it from a still snapshot of the pose (NiControllerManager::BlendFromPose), holding
+// the new animation at its first frame for the blend. The bones stop moving for that time. With blend smoothing on,
+// the new animation eases in instead, and the animations that were cut come back for the blend and ease out from where
+// they were. Still done the game's way: a restart of the animation that was cut, a start past its first frame or in
+// step with another, an actor down, unconscious or dead (the ragdoll's pose is only in the snapshot), and the Pip-Boy
+// and idles (timed against the snapshot blend).
+typedef struct {
+    uint32_t ad, seq, state, frame;
+    float start, end;
+} Cut;
+static __thread Cut cuts[8];
+static __thread int ncuts;
+// AnimData::ClearGroup's two DeactivateSequence calls (0x496208, 0x4961de), before them
+void fme_knvse_cut(uint32_t ad, uint32_t seq, float ease) {
+    if (ease > 0 || !seq || !ad || !rds32(seq + 0x44)) return;
+    int w = 0;
+    for (int i = 0; i < ncuts; i++)   // a cut belongs to the start that follows in the same frame
+        if (cuts[i].frame == blend_frame && cuts[i].seq != seq) cuts[w++] = cuts[i];
+    ncuts = w;
+    if (ncuts < 8) cuts[ncuts++] = (Cut){ad, seq, rds32(seq + 0x44), blend_frame, rdsf(seq + 0x4c), rdsf(seq + 0x50)};
+}
+static int posed_by_ragdoll(uint32_t ad) {
+    uint32_t a = AD_ACTOR(ad), proc = is_actor(a) ? rds32(a + 0x68) : 0;
+    if (!is_actor(a) || rds32(a + 0x108) != 0) return 1;   // life state: not alive and well
+    return proc && rds32(proc + 0x28) <= 1 && rds8(proc + 0x13c) != 0;   // knocked down / getting up
+}
+// NiControllerManager::BlendFromPose (0xa2f800), at its start: from AnimData's start of a group (returns to 0x4953e4,
+// the AnimData at the caller's ebp-0x5c). 1: handled, the result in *ok.
+int fme_knvse_blend_from_pose(uint32_t mgr, uint32_t ad, uint32_t args, int *ok) {
+    int mine = ncuts;
+    ncuts = 0;
+    if (!FIX_ON("bFixBlendFromPose") || !blend_on() || !ad) return 0;
+    if (!fx) fx = fme_api();
+    uint32_t seq = rds32(args), sync = rds32(args + 0x10);
+    float dest_frame = rdsf(args + 4), dur = rdsf(args + 8);
+    if (!seq || dest_frame != 0 || sync || posed_by_ragdoll(ad)) return 0;
+    static int pip = -2, pipc, dyn, spec;
+    if (pip == -2) groups_init(), pip = group_named("PipBoy"), pipc = group_named("PipBoyChild"), dyn = group_named("DynamicIdle"), spec = group_named("SpecialIdle");
+    unsigned g = SEQ_GROUP(seq) & 0xff;
+    if (SEQ_GROUP(seq) == 0xffff || (int)g == pip || (int)g == pipc || (int)g == dyn || (int)g == spec) return 0;
+    Cut mycuts[8];
+    int n = 0;
+    for (int i = 0; i < mine; i++) {
+        if (cuts[i].ad != ad || cuts[i].frame != blend_frame) continue;
+        if (cuts[i].seq == seq) return 0;   // started over: nothing of its own to fade
+        mycuts[n++] = cuts[i];
+    }
+    uint32_t q[6] = {seq, 0, 1, fbits(rdsf(seq + 0x1c)), fbits(dur), 0};
+    if (!(fx->call_this(FNV_MGR_ACTIVATE, mgr, 6, q) & 0xff)) return 0;
+    for (int i = 0; i < n; i++) {
+        Cut *k = &mycuts[i];
+        if (rds32(k->seq + 0x44) != 0 || k->state < 1 || k->state > 3) continue;
+        uint32_t a[6] = {k->seq, 0, 0, fbits(rdsf(k->seq + 0x1c)), fbits(0), 0};   // where the cut left it
+        if (!(fx->call_this(FNV_MGR_ACTIVATE, mgr, 6, a) & 0xff)) continue;
+        if (k->state == 3) {   // an ease-out goes on as it was
+            wrs32(k->seq + 0x44, 3), wrsf(k->seq + 0x4c, k->start), wrsf(k->seq + 0x50, k->end);
+            continue;
+        }
+        uint32_t d[2] = {k->seq, fbits(dur)};
+        fx->call_this(FNV_MGR_DEACTIVATE, mgr, 2, d);
+    }
+    static int cnt;
+    if (cnt++ < 20) fix_trace("BlendFromPose", "%s eases in over %.2fs; %d cut animations ease out", SEQ_NAME(seq), dur, n);
+    *ok = 1;
+    return 1;
 }

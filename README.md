@@ -20,13 +20,13 @@ extender load as they are. Mods are never modified.
   (`folder`, `mod`, `form`, `condition`, `pollCondition`, `priority`, `matchBaseAnimGroup`),
   `kNVSE_overrides.json`, random, `_order_` and up/down variants, the `Script:`, `scriptLine:` and `SoundPath:` text
   keys, the `kNVSE:` movement events, `kNVSE.ini` settings, and its 60 script commands under its own opcodes, so
-  mods that check for kNVSE find it (version 46). Fourteen of its engine fixes, each on while its setting is:
+  mods that check for kNVSE find it (version 46). Sixteen of its engine fixes, each on while its setting is:
   `bFixIdleStrafing`, `bFixBlendAnimMultipliers`, `bFixLoopingReloads`, `bFixReloadStartAllowReloadTweak`,
   `bFixAimUpDownVariants`, `bFixWrongAnimName`, `bFixShortGaitBlend`, `bFixModReloadAnims`,
   `bFixBlendSamePriority`, `bFixEndKeyTimeShorterThanStopTime`, `bFixRootMotionAfterMovement`,
-  `bFixAccumRootBlend`, and for the player `bFixWeaponStance` and `bFixAttackISTransition`; and its blend smoothing (`bBlendSmoothing`,
-  `fBlendSmoothness`, the `noBlendSmoothing` / `noBlend` text keys). Not done yet: its other engine fixes, the
-  fixes built on the smoothing, additive animations,
+  `bFixAccumRootBlend`, `bFixGaitSwitch`, `bFixMovementMorphKeys`, and for the player `bFixWeaponStance` and `bFixAttackISTransition`; and its
+  blend smoothing (`bBlendSmoothing`, `fBlendSmoothness`, the `noBlendSmoothing` / `noBlend` text keys) with
+  `bFixBlendFromPose`. Not done yet: its other engine fixes, additive animations,
   interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
   `ForceFireWeapon`...), `_start` / `_stop` transitions, KF files inside BSA archives, and its exports for other
   plugins.
