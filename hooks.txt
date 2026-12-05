@@ -179,3 +179,8 @@ a392b0 { uint32_t r_; int fme_knvse_accum_add(CPU *, uint32_t, uint32_t *); if (
 a393c0 { int fme_knvse_accum_remove(CPU *, uint32_t); if (fme_knvse_accum_remove(c, R_ecx)) { R_esp += 8; return; } }
 a3a627 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_accum_calc_before(CPU *, uint32_t); fme_knvse_accum_calc_before(c, R_ecx); c->esp = e_; }
 a3a62c { void fme_knvse_accum_calc_after(uint32_t); fme_knvse_accum_calc_after(R_esi); }
+# kNVSE bFixAttackISTransition / bFixWeaponStance: a variant switched to mid-ease-in counts as playing when its source would have
+491b20 { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0xffffff60u), R_eax); }
+491c78 { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0xffffff60u), R_eax); }
+494bed { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0x8u), R_eax); }
+494c0e { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0x8u), R_eax); }

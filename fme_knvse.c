@@ -14,7 +14,8 @@
 // engine fixes are written here at the game sites kNVSE patches ("engine fixes", at the end): bFixIdleStrafing,
 // bFixBlendAnimMultipliers, bFixLoopingReloads, bFixReloadStartAllowReloadTweak, bFixAimUpDownVariants,
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
-// bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement and bFixAccumRootBlend. The others, and its blend smoothing pipeline with the fixes built on it,
+// bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
+// bFixAttackISTransition (the player's). The others, and its blend smoothing pipeline with the fixes built on it,
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -2508,6 +2509,7 @@ int fme_knvse_has(const char *name) {
 }
 
 // ---- once a frame (fme.c): text keys, polled conditions, movement events ----
+static void fixes_frame(void);
 void fme_knvse_frame(void) {
     if (!fx) fx = fme_api();
     if (!main_known) {
@@ -2520,6 +2522,7 @@ void fme_knvse_frame(void) {
     keys_frame();
     poll_frame();
     moves_frame();
+    fixes_frame();
 }
 // a save loaded: the actors' animation data are new
 void fme_knvse_on_load(void) {
@@ -3141,4 +3144,184 @@ void fme_knvse_accum_calc_after(uint32_t blend) {
     calc_first = 0;
     uint32_t delta = ACC_ITEM(blend, calc_index) + 0x24;
     for (int k = 0; k < 8; k++) wrs32(delta + 4 * k, NEG_FLT_MAX_BITS);   // translate, rotate, scale: all none
+}
+
+// ---- bFixWeaponStance / bFixAttackISTransition: the player's weapon animation moved to another variant of itself while
+// it plays. The game picks an attack's or reload's stance (standing, sneaking) and its aim (hip, iron sights) once, as
+// it starts, and keeps it to the end, so crouching mid-reload or raising the sights mid-shot leaves the arms in the old
+// pose. Here the playing sequence cross-fades to the variant at the same point of its length, and the anim data and
+// process are told the variant plays, so the rest of the action (its hit, eject and end keys) runs from it.
+#define FNV_NEAREST_GROUP 0x00495740u    // AnimData::GetNearestGroupID(group, no recursion) (thiscall)
+#define FNV_SET_ACTION_SEQ 0x008a73e0u   // Actor::SetAnimActionAndSequence(action, sequence) (thiscall)
+#define FNV_DEFAULT_BLEND 0x011c56fcu    // the default blend setting; its value at +4
+#define SEQ_STATE(s) rds32((s) + 0x44)
+#define AD_SEQ(ad, i) rds32((ad) + 0xe0 + 4u * (unsigned)(i))
+#define MOVE_BITS 0x7000u
+typedef struct {
+    uint32_t ad, seq, src;
+    float from;   // the game time the source's own ease-in would have ended; then the variant counts as playing
+} Variant;
+static Variant variants[16];
+static int nvariants;
+static pthread_mutex_t variant_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static float group_blend_in(uint32_t seq) {   // TESAnimGroup: blend +0x29, blend in +0x2a, in frames of 1/30 s
+    uint32_t g = seq ? rds32(seq + 0x74) : 0;
+    unsigned f = g >= 0x10000 ? (rds8(g + 0x2a) ? rds8(g + 0x2a) : rds8(g + 0x29)) : 0;
+    return f ? f / 30.0f : rdsf(FNV_DEFAULT_BLEND + 4);
+}
+// the sequence the anim data would play for a group: an override first, else the game's own from the group map
+static uint32_t group_sequence(uint32_t ad, unsigned gid) {
+    Choice ch;
+    pthread_mutex_lock(&reg_lock);
+    int found = nentries && choose(ad, (int)gid, NULL, &ch);
+    pthread_mutex_unlock(&reg_lock);
+    if (found) return actor_sequence(ad, ch.path);
+    uint32_t out = gcalloc(1, 4), k[2] = {gid, out}, s = 0;
+    if (fx->call_this(FNV_MAP_LOOKUP, AD_MAP(ad), 2, k) & 0xff) {
+        uint32_t base = rds32(out), ia[1] = {0xffffffffu};
+        if (base) s = fx->call_this(rds32(rds32(base) + 0x10), base, 1, ia);   // a multiple: one of them
+    }
+    gfree(out);
+    return s;
+}
+static unsigned nearest_group(uint32_t ad, unsigned gid) {
+    uint32_t a[2] = {gid, 0};
+    return fx->call_this(FNV_NEAREST_GROUP, ad, 2, a) & 0xffff;
+}
+// the cross-fade: slot's playing sequence to target, at the same proportion of its length
+static int to_variant(uint32_t ad, uint32_t target, int slot, float blend) {
+    uint32_t src = AD_SEQ(ad, slot), st = src ? SEQ_STATE(src) : 0;
+    if (!src || !target || src == target || (st != 1 && st != 2) || SEQ_STATE(target) != 0) return 0;
+    float t = rdsf(ad + 0xd0), end_s = rdsf(src + 0x30), end_t = rdsf(target + 0x30), freq = rdsf(target + 0x28);
+    float frame = end_s > 0 ? rdsf(src + 0x3c) / end_s * end_t : 0, from = -1e30f;
+    if (st == 2) from = rds32(src + 0x4c) == NEG_FLT_MAX_BITS ? t + rdsf(src + 0x50) : rdsf(src + 0x50);
+    uint32_t q[7] = {src, target, fbits(blend), 0, 1, fbits(rdsf(src + 0x1c)), 0};
+    if (!(fx->call_this(FNV_MGR_CROSSFADE, AD_MGR(ad), 7, q) & 0xff)) return 0;
+    wrsf(target + 0x48, (freq > 0 ? frame / freq : frame) - t);
+    unsigned g = SEQ_GROUP(target);
+    wrs32(ad + 0xe0 + 4u * (unsigned)slot, target);
+    if (g != 0xffff) wrs16(ad + 0x4c + 2u * (unsigned)slot, (uint16_t)g);
+    uint32_t actor = AD_ACTOR(ad), proc = is_actor(actor) ? rds32(actor + 0x68) : 0;
+    if (slot >= 4 && slot <= 6 && proc && rds32(proc + 0x28) == 0 && !ad_is_1st(ad) &&
+        rds32(proc + 0x1c4 + 4u * (unsigned)(slot - 4)) == src)
+        wrs32(proc + 0x1c4 + 4u * (unsigned)(slot - 4), target);
+    pthread_mutex_lock(&variant_lock);
+    int i;
+    for (i = 0; i < nvariants && variants[i].ad != ad; i++) {}
+    if (i == nvariants || variants[i].seq != src) {   // a variant of a variant keeps the first one's time
+        if (i == nvariants && nvariants < 16) nvariants++;
+        if (i < 16) variants[i] = (Variant){ad, target, src, from};
+    } else
+        variants[i].seq = target, variants[i].src = src;
+    pthread_mutex_unlock(&variant_lock);
+    return 1;
+}
+// the hooks after the anim data's GetState tests (0x491b20 and 0x491c78 in its update, 0x494bed and 0x494c0e when a
+// sequence's keys run): a variant that came in mid-ease-in counts as playing when its source would have, so the action's
+// keys come when they would have without the switch. The source, fading out, keeps time with it.
+uint32_t fme_knvse_variant_state(uint32_t seq, uint32_t state) {
+    if (!nvariants || !seq) return state;
+    uint32_t r = state;
+    pthread_mutex_lock(&variant_lock);
+    for (int i = 0; i < nvariants; i++) {
+        Variant *v = &variants[i];
+        if (AD_SEQ(v->ad, 4) != v->seq && AD_SEQ(v->ad, 5) != v->seq && AD_SEQ(v->ad, 6) != v->seq) {
+            variants[i--] = variants[--nvariants];   // it no longer plays
+            continue;
+        }
+        if (v->seq != seq) continue;
+        float t = rdsf(v->ad + 0xd0);
+        if (state == 2 && t >= v->from) r = 1;
+        uint32_t src = v->src;
+        float end_t = rdsf(seq + 0x30), end_s = rdsf(src + 0x30), fs = rdsf(src + 0x28);
+        if (SEQ_STATE(src) == 3 && end_t > 0 && fs > 0) {
+            float p = rdsf(seq + 0x3c) / end_t;
+            wrsf(src + 0x48, p * end_s / fs - t);
+        }
+    }
+    pthread_mutex_unlock(&variant_lock);
+    return r;
+}
+static void set_action_seq(uint32_t actor, uint32_t src3, uint32_t target3) {
+    uint32_t proc = rds32(actor + 0x68);
+    if (!proc || fx->call_this(rds32(rds32(proc) + 0x3e8), proc, 0, NULL) != src3) return;
+    uint32_t a[2] = {fx->call_this(rds32(rds32(proc) + 0x3e4), proc, 0, NULL) & 0xffff, target3};
+    fx->call_this(FNV_SET_ACTION_SEQ, actor, 2, a);
+}
+// the weapon sequences (weapon, up, down) of one anim data moved from groups g to want: 1 if the weapon one moved
+static int weapon_to_variants(uint32_t ad, unsigned g, unsigned want, float blend, int nearest) {
+    if (!ad) return 0;
+    unsigned v = nearest ? nearest_group(ad, want) : want;
+    if (v == 0xffff || v == g || (nearest && (v & ~MOVE_BITS) != (g & ~MOVE_BITS))) return 0;
+    if (!to_variant(ad, group_sequence(ad, v), 4, blend)) return 0;
+    for (unsigned k = 1; k <= 2; k++) {
+        uint32_t s = AD_SEQ(ad, 4 + k);
+        if (s && SEQ_GROUP(s) == g + k) to_variant(ad, group_sequence(ad, v + k), 4 + (int)k, blend);
+    }
+    return 1;
+}
+static void fix_weapon_stance(uint32_t pl, uint32_t ad3) {
+    uint32_t seq = AD_SEQ(ad3, 4);
+    unsigned g = seq ? SEQ_GROUP(seq) : 0xffff;
+    if (g == 0xffff || !strncasecmp(group_names[g & 0xff], "Aim", 3) || SEQ_STATE(seq) == 0) return;
+    uint32_t q[4] = {g & 0xff, weapon_info(pl), 0, ad3};
+    unsigned bits = fx->call_this(FNV_ANIM_ACTOR_GROUP, pl, 4, q) & MOVE_BITS;
+    if ((g & MOVE_BITS) == bits) return;
+    float blend = -1;
+    for (int s = 1; s >= 0 && blend < 0; s--) {   // the body's own move to the stance: end together with it
+        uint32_t b = AD_SEQ(ad3, s);
+        if (b && SEQ_STATE(b) == 2) {
+            float end = rdsf(b + 0x50);
+            blend = rds32(b + 0x4c) == NEG_FLT_MAX_BITS ? end : end - rdsf(ad3 + 0xd0);
+        }
+    }
+    unsigned want = (g & ~MOVE_BITS) | bits;
+    uint32_t target_probe = group_sequence(ad3, nearest_group(ad3, want));
+    if (blend <= 0) blend = group_blend_in(target_probe);
+    if (!weapon_to_variants(ad3, g, want, blend, 1)) return;
+    static int n;
+    if (n++ < 20) fix_trace("WeaponStance", "%s -> %s (%.2fs)", SEQ_NAME(seq), SEQ_NAME(AD_SEQ(ad3, 4)), blend);
+    uint32_t ad1 = anim_data_1st(), s1 = ad1 ? AD_SEQ(ad1, 4) : 0;
+    if (s1 && SEQ_GROUP(s1) != 0xffff) weapon_to_variants(ad1, SEQ_GROUP(s1), (SEQ_GROUP(s1) & ~MOVE_BITS) | bits, blend, 1);
+    set_action_seq(pl, seq, AD_SEQ(ad3, 4));
+}
+static void fix_attack_is(uint32_t pl, uint32_t ad3) {
+    static int aim = -2, aim_is;
+    if (aim == -2) groups_init(), aim = group_named("Aim"), aim_is = group_named("AimIS");
+    uint32_t proc = rds32(pl + 0x68), seq = AD_SEQ(ad3, 4);
+    unsigned g = seq ? SEQ_GROUP(seq) : 0xffff;
+    if (!proc || g == 0xffff || rds32(ad3 + 0x5c + 4 * 4) < 1) return;
+    unsigned b = g & 0xff;
+    const char *n = group_names[b];
+    if (!*n || !strncasecmp(n, "Aim", 3)) return;
+    char with[48];
+    int to_is;
+    snprintf(with, sizeof with, "%sIS", n);
+    if (b + 3 < NGROUPS && !strcasecmp(group_names[b + 3], with)) to_is = 1;
+    else if (b >= 3 && (snprintf(with, sizeof with, "%sIS", group_names[b - 3]), !strcasecmp(n, with))) to_is = 0;
+    else return;
+    if ((rds8(proc + 0x228) != 0) != to_is) return;   // aiming now as the attack already is
+    unsigned want = to_is ? g + 3 : g - 3;
+    int ag = to_is ? aim_is : aim;
+    float blend = ag >= 0 ? group_blend_in(group_sequence(ad3, (g & ~0xffu) | (unsigned)ag)) : 0.2f;
+    if (!weapon_to_variants(ad3, g, want, blend, 0)) return;
+    static int cnt;
+    if (cnt++ < 20) fix_trace("AttackISTransition", "%s -> %s (%.2fs)", SEQ_NAME(seq), SEQ_NAME(AD_SEQ(ad3, 4)), blend);
+    uint32_t ad1 = anim_data_1st(), s1 = ad1 ? AD_SEQ(ad1, 4) : 0;
+    unsigned g1 = s1 ? SEQ_GROUP(s1) : 0xffff;
+    if (g1 != 0xffff && (g1 & 0xff) == b) weapon_to_variants(ad1, g1, to_is ? g1 + 3 : g1 - 3, blend, 0);
+    set_action_seq(pl, seq, AD_SEQ(ad3, 4));
+}
+// once a frame, outside menus
+static void fixes_frame(void) {
+    uint32_t pl = player(), im = rds32(0x011d8a80u);
+    if (!pl || (im && rds8(im + 0xc) == 2)) return;
+    int stance = FIX_ON("bFixWeaponStance"), is = FIX_ON("bFixAttackISTransition");
+    if (!stance && !is) return;
+    uint32_t ad3 = anim_data_3rd(pl);
+    if (!ad3) return;
+    groups_init();
+    if (stance) fix_weapon_stance(pl, ad3);
+    if (is) fix_attack_is(pl, ad3);
 }
