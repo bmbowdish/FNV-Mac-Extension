@@ -214,3 +214,7 @@ a2f800 { if (rd32(R_esp) == 0x4953e4u) { int fme_knvse_blend_from_pose(uint32_t,
 # kNVSE bFixWeaponParentSwitch / bEaseWeaponHolster: after the Weapon node's blend (single and several items)
 a41136 { int fme_knvse_wps_post(uint32_t, uint32_t, uint32_t, float); int r_ = fme_knvse_wps_post(R_esi, rd32(R_esp + 0xc), rd32(R_esp + 0x10), rdsf(R_esp + 8)); if (r_ >= 0) R_eax = (R_eax & ~0xffu) | (uint32_t)r_; }
 a41165 { int fme_knvse_wps_post(uint32_t, uint32_t, uint32_t, float); int r_ = fme_knvse_wps_post(R_esi, rd32(R_esp + 0xc), rd32(R_esp + 0x10), rdsf(R_esp + 8)); if (r_ >= 0) R_eax = (R_eax & ~0xffu) | (uint32_t)r_; }
+# kNVSE respectEndKey: the a: key from the first person KF; LoadAnimation sees the original anim group
+495e71 { uint32_t fme_knvse_rek_text_keys(uint32_t, uint32_t); R_eax = fme_knvse_rek_text_keys(rd32(rd32(R_ebp + 0xffffffe0u) + 0xf0u), R_eax); }
+490768 { void fme_knvse_rek_note(uint32_t); fme_knvse_rek_note(R_ecx); }
+49076d { uint32_t fme_knvse_rek_group(uint32_t); R_eax = fme_knvse_rek_group(R_eax); }

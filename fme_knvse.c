@@ -19,7 +19,8 @@
 // fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose, bFixSpineBlendBug,
 // bFixOverlappingBlends, bMovementTransitions (the player's _start / _stop clips, in the third person view) and
 // bAimTransitions (the player's aim-in-the-sights _start / _stop clips), bFixWeaponParentSwitch and
-// bEaseWeaponHolster. The others
+// bEaseWeaponHolster; and the respectEndKey / respectTextKeys text keys with bFixWrongAKeyInRespectEndKeyAnim,
+// bFixMissingPrnKey and bFixWrongPrnKey. The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -1366,6 +1367,7 @@ static Polled polled[128];
 static int npolled;
 
 uint32_t fme_knvse_mt_start(uint32_t ad, uint32_t dest, unsigned group, int seqtype);
+void fme_knvse_rek_start(uint32_t ad, uint32_t dest, unsigned group);
 void fme_knvse_mt_start_after(uint32_t ad);
 uint32_t fme_knvse_mt_root_state(uint32_t seq, uint32_t state);
 // ---- the hook: AnimData::TransitionToSequence(sequence, group, sequence type), ecx the anim data ----
@@ -1414,6 +1416,7 @@ void fme_knvse_transition(CPU *c, uint32_t ad) {
         wrs32(c->esp, chosen);
         dest = chosen;
     }
+    fme_knvse_rek_start(ad, dest, (unsigned)group);
     uint32_t mt = fme_knvse_mt_start(ad, dest, (unsigned)group, seqtype);
     if (mt != dest) {
         wrs32(c->esp, mt);
@@ -3380,10 +3383,12 @@ static void fix_attack_is(uint32_t pl, uint32_t ad3) {
 }
 // once a frame, outside menus
 static void aim_transitions_frame(uint32_t pl);
+static void respect_end_key_frame(uint32_t pl);
 static void fixes_frame(void) {
     uint32_t pl = player(), im = rds32(0x011d8a80u);
     if (!pl || (im && rds8(im + 0xc) == 2)) return;
     aim_transitions_frame(pl);
+    respect_end_key_frame(pl);
     int stance = FIX_ON("bFixWeaponStance"), is = FIX_ON("bFixAttackISTransition");
     if (!stance && !is) return;
     uint32_t ad3 = anim_data_3rd(pl);
@@ -4787,4 +4792,250 @@ int fme_knvse_wps_post(uint32_t b, uint32_t target, uint32_t value, float time) 
 out:
     pthread_mutex_unlock(&hol_lock);
     return ret;
+}
+
+// ---- respectEndKey / respectTextKeys (1st person KFs): the game times the player's actions (hits, reload rounds, the
+// end of an attack or reload) by the keys of the third person sequence, also in the first person view. A first person
+// KF with one of these text keys has the third person sequence of its group take its key times and blends instead:
+// the sequence gets a copy of its anim group (TESAnimGroup +0x74) with the first person one's key times (+0x14) and
+// blends (+0x29..+0x2b), and its a: (next attack) key comes from the first person KF (AnimData::GetNextWeaponSequenceKey,
+// 0x495e6c). The copy is taken back once no first person KF claims it (a frame later), and AnimData::LoadAnimation's
+// check that it has a KF already (0x490768) sees the original. With it, two fixes of the first person KFs:
+// bFixWrongAKeyInRespectEndKeyAnim (an attack's a: key naming another attack, where the third person KF doesn't have
+// that key too, names its own attack again) and bFixMissingPrnKey / bFixWrongPrnKey (an equip or unequip without a prn:
+// node, or naming one the skeleton doesn't have, uses Bip01 R Hand for an equip and Bip01 Translate for an unequip).
+typedef struct {
+    uint32_t a3, a1, orig, copy;
+    int claimed;
+} RekSwap;
+static RekSwap reks[8];
+static int nreks;
+static pthread_mutex_t rek_lock = PTHREAD_MUTEX_INITIALIZER;
+static int key_line_is(uint32_t seq, const char *word) {   // a text key line that is the word (any case)
+    uint32_t arr;
+    int n = kf_keys(seq, &arr);
+    size_t wl = strlen(word);
+    for (int i = 0; i < n; i++) {
+        const char *t = gp(rds32(arr + 8 * i + 4));
+        while (t && *t) {
+            while (*t == '\r' || *t == '\n' || *t == ' ')
+                t++;
+            size_t l = strcspn(t, "\r\n");
+            while (l && t[l - 1] == ' ')
+                l--;
+            if (l == wl && !strncasecmp(t, word, wl)) return 1;
+            t += strcspn(t, "\r\n");
+        }
+    }
+    return 0;
+}
+static int respects_end_key(uint32_t seq) {
+    static __thread uint32_t last_seq, last_keys;
+    static __thread int last;
+    uint32_t keys = rds32(seq + 0x20);
+    if (seq == last_seq && keys == last_keys) return last;
+    last_seq = seq, last_keys = keys;
+    return last = !kf_no_fix(seq) && (key_line_is(seq, "respectEndKey") || key_line_is(seq, "respectTextKeys"));
+}
+// TESAnimGroup key times (a SimpleFixedArray at +0x14): its count and data, whichever order they have
+static void group_times(uint32_t g, uint32_t *count_at, uint32_t *data_at) {
+    if (rds32(g + 0x14) < 0x10000)
+        *count_at = g + 0x14, *data_at = g + 0x18;
+    else
+        *data_at = g + 0x14, *count_at = g + 0x18;
+}
+static void copy_times(uint32_t to, uint32_t from) {
+    uint32_t tc, td, fc, fd;
+    group_times(to, &tc, &td);
+    group_times(from, &fc, &fd);
+    uint32_t n = rds32(fc), src = rds32(fd);
+    if (n > 256 || (n && src < 0x10000)) n = 0;
+    uint32_t data = n ? gcalloc(n, 4) : 0;
+    for (uint32_t i = 0; i < n; i++)
+        wrs32(data + 4 * i, rds32(src + 4 * i));
+    wrs32(tc, n), wrs32(td, data);   // the old array of a copy of ours is left: a key lookup may be reading it
+    for (int i = 0x29; i <= 0x2b; i++)
+        wrs8(to + i, rds8(from + i));
+}
+static void rek_apply(uint32_t a3, uint32_t a1) {
+    uint32_t times = rds32(a1 + 0x74), cur = rds32(a3 + 0x74);
+    if (times < 0x10000 || cur < 0x10000) return;
+    pthread_mutex_lock(&rek_lock);
+    RekSwap *s = NULL;
+    for (int i = 0; i < nreks && !s; i++)
+        if (reks[i].a3 == a3) s = &reks[i];
+    if (s && cur == s->copy) {
+        if (s->a1 != a1) copy_times(s->copy, times), s->a1 = a1;
+        s->claimed = 1;
+        pthread_mutex_unlock(&rek_lock);
+        return;
+    }
+    if (!s && nreks < 8) s = &reks[nreks++], s->a3 = a3;
+    if (!s) {
+        pthread_mutex_unlock(&rek_lock);
+        return;
+    }
+    uint32_t copy = gcalloc(1, 0x40);   // never freed by the game: its count never comes down to 0
+    for (int i = 0; i < 0x3c; i += 4)
+        wrs32(copy + i, rds32(cur + i));
+    wrs32(copy + 4, 0x100000);
+    copy_times(copy, times);
+    s->a1 = a1, s->orig = cur, s->copy = copy, s->claimed = 1;
+    wrs32(a3 + 0x74, copy);
+    pthread_mutex_unlock(&rek_lock);
+    static int n;
+    if (n++ < 20) {
+        uint32_t c3, d3, c1, d1;
+        group_times(cur, &c3, &d3);
+        group_times(copy, &c1, &d1);
+        fix_trace("RespectEndKey", "%s takes the key times of %s (%u keys, last %.3f; its own %u, last %.3f)", SEQ_NAME(a3), SEQ_NAME(a1),
+                  rds32(c1), rds32(c1) ? rdsf(rds32(d1) + 4 * (rds32(c1) - 1)) : 0.0f, rds32(c3),
+                  rds32(c3) ? rdsf(rds32(d3) + 4 * (rds32(c3) - 1)) : 0.0f);
+    }
+}
+static void rek_keep(uint32_t a3) {
+    pthread_mutex_lock(&rek_lock);
+    for (int i = 0; i < nreks; i++)
+        if (reks[i].a3 == a3 && rds32(a3 + 0x74) == reks[i].copy) reks[i].claimed = 1;
+    pthread_mutex_unlock(&rek_lock);
+}
+static void rek_end_frame(void) {
+    if (!nreks) return;
+    pthread_mutex_lock(&rek_lock);
+    for (int i = 0; i < nreks; i++) {
+        RekSwap *s = &reks[i];
+        if (s->claimed) {
+            s->claimed = 0;
+            continue;
+        }
+        if (rds32(s->a3 + 0x74) == s->copy) wrs32(s->a3 + 0x74, s->orig);
+        reks[i--] = reks[--nreks];
+    }
+    pthread_mutex_unlock(&rek_lock);
+}
+static uint32_t rek_source(uint32_t a3) {   // the first person sequence whose times a3 has, or 0
+    if (!nreks || !a3) return 0;
+    uint32_t r = 0;
+    pthread_mutex_lock(&rek_lock);
+    for (int i = 0; i < nreks && !r; i++)
+        if (reks[i].a3 == a3 && rds32(a3 + 0x74) == reks[i].copy) r = reks[i].a1;
+    pthread_mutex_unlock(&rek_lock);
+    return r;
+}
+// a: key lookup (after 0x495e6c, which took the weapon section's text keys)
+uint32_t fme_knvse_rek_text_keys(uint32_t seq, uint32_t keys) {
+    uint32_t a1 = rek_source(seq);
+    return a1 ? rds32(a1 + 0x20) : keys;
+}
+// LoadAnimation's anim group check (0x490768 notes the sequence, 0x49076d gets its group)
+static __thread uint32_t rek_noted;
+void fme_knvse_rek_note(uint32_t seq) {
+    rek_noted = seq;
+}
+uint32_t fme_knvse_rek_group(uint32_t group) {
+    uint32_t seq = rek_noted, r = group;
+    rek_noted = 0;
+    if (!nreks || !seq) return group;
+    pthread_mutex_lock(&rek_lock);
+    for (int i = 0; i < nreks; i++)
+        if (reks[i].a3 == seq && group == reks[i].copy) r = reks[i].orig;
+    pthread_mutex_unlock(&rek_lock);
+    return r;
+}
+// bFixWrongAKeyInRespectEndKeyAnim
+static void fix_a_key(uint32_t a1, uint32_t ad3) {
+    if (!FIX_ON("bFixWrongAKeyInRespectEndKeyAnim")) return;
+    static const char chars[] = "345678l";
+    static int ids[7] = {-2};
+    if (ids[0] == -2) {
+        groups_init();
+        const char *nm[7] = {"Attack3", "Attack4", "Attack5", "Attack6", "Attack7", "Attack8", "AttackLeft"};
+        for (int i = 0; i < 7; i++)
+            ids[i] = group_named(nm[i]);
+    }
+    unsigned g = SEQ_GROUP(a1);
+    if (g == 0xffff) return;
+    int base = (int)(g & 0xff), own = -1;
+    const char *gn = group_names[base];
+    if (strlen(gn) > 2 && !strcasecmp(gn + strlen(gn) - 2, "IS")) base -= 3;   // an attack in the sights: its attack
+    for (int i = 0; i < 7; i++)
+        if (ids[i] == base) own = i;
+    if (own < 0) return;
+    uint32_t arr;
+    int n = kf_keys(a1, &arr);
+    for (int i = 0; i < n; i++) {
+        uint32_t at = arr + 8 * i + 4;
+        const char *t = gp(rds32(at));
+        if (!t || t[0] != 'a' || t[1] != ':') continue;
+        const char *p = strchr(chars, tolower((unsigned char)t[2]));
+        if (!p || !t[2] || p - chars == own) return;
+        uint32_t a3 = AD_SEQ(ad3, 4), arr3;   // the third person KF has the same key: meant so
+        int n3 = a3 ? kf_keys(a3, &arr3) : 0;
+        for (int j = 0; j < n3; j++)
+            if (rds32(arr3 + 8 * j + 4) == rds32(at)) return;
+        char nt[4] = {'a', ':', chars[own], 0};
+        fix_trace("WrongAKeyInRespectEndKeyAnim", "%s: %s -> %s", SEQ_NAME(a1), t, nt);
+        fixed_string_set(at, nt);
+        return;
+    }
+}
+// bFixMissingPrnKey / bFixWrongPrnKey: the anim group's parent node (+0x30)
+static void fix_prn(uint32_t a1, uint32_t ad1) {
+    int eq, uneq, hol;
+    unsigned g = SEQ_GROUP(a1);
+    uint32_t grp = rds32(a1 + 0x74);
+    if (g == 0xffff || grp < 0x10000 || !wps_groups(&eq, &uneq, &hol)) return;
+    int base = (int)(g & 0xff);
+    if (base != eq && base != uneq) return;
+    const char *want = base == eq ? "Bip01 R Hand" : "Bip01 Translate";
+    uint32_t prn = rds32(grp + 0x30);
+    if (!prn) {
+        if (!FIX_ON("bFixMissingPrnKey")) return;
+        fix_trace("MissingPrnKey", "%s: no prn: key, %s", SEQ_NAME(a1), want);
+        fixed_string_set(grp + 0x30, want);
+        return;
+    }
+    if (!FIX_ON("bFixWrongPrnKey")) return;
+    const char *pn = gp(prn);
+    if (pn && (!strcmp(pn, "Bip01 R Hand") || !strcmp(pn, "Bip01 Translate"))) return;
+    uint32_t root = rds32(ad1 + 8);   // the skeleton's root: does it have the node?
+    if (root < 0x10000) return;
+    uint32_t h = gcalloc(1, 4);
+    wrs32(h, prn);
+    uint32_t found = fx->call_this(rds32(rds32(root) + 0x9c), root, 1, &h);
+    gfree(h);
+    if (found) return;
+    fix_trace("WrongPrnKey", "%s: no node %s, %s", SEQ_NAME(a1), pn ? pn : "?", want);
+    fixed_string_set(grp + 0x30, want);
+}
+// every frame, first person: the third person sequences of the first person KFs that respect their keys
+static void respect_end_key_frame(uint32_t pl) {
+    rek_end_frame();
+    if (!player_in_1st()) return;
+    uint32_t ad1 = anim_data_1st(), ad3 = anim_data_3rd(pl);
+    if (!ad1 || !ad3) return;
+    for (int s = 0; s < 8; s++) {
+        uint32_t a1 = AD_SEQ(ad1, s);
+        if (!a1 || SEQ_GROUP(a1) == 0xffff || !respects_end_key(a1)) continue;
+        uint32_t a3 = AD_SEQ(ad3, s);
+        if (!a3 || SEQ_GROUP(a3) == 0xffff || (SEQ_GROUP(a3) & 0xff) != (SEQ_GROUP(a1) & 0xff)) continue;
+        if (SEQ_STATE(a1) != 0) {
+            fix_a_key(a1, ad3);
+            fix_prn(a1, ad1);
+            rek_apply(a3, a1);
+        } else
+            rek_keep(a3);
+    }
+}
+// TransitionToSequence of the player's third person skeleton in the first person view: the first person KF of the
+// group, if it respects its keys, gives its times (and blends) before the start; with a noBlend key, no blend
+void fme_knvse_rek_start(uint32_t ad, uint32_t dest, unsigned group) {
+    uint32_t pl = player();
+    if (!dest || !pl || ad != anim_data_3rd(pl) || !player_in_1st() || group == 0xffff) return;
+    uint32_t ad1 = anim_data_1st(), a1 = ad1 ? group_sequence(ad1, group) : 0;
+    if (!a1 || !respects_end_key(a1)) return;
+    if (key_line_is(a1, "noBlend"))
+        wrs8(ad + 0x120, 1);
+    else
+        rek_apply(dest, a1);
 }
