@@ -16,7 +16,7 @@
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
 // bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, and its blend smoothing (bBlendSmoothing,
-// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose. The others,
+// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose. The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
