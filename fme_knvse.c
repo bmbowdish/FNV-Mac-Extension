@@ -15,7 +15,8 @@
 // bFixBlendAnimMultipliers, bFixLoopingReloads, bFixReloadStartAllowReloadTweak, bFixAimUpDownVariants,
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
-// bFixAttackISTransition (the player's). The others, and its blend smoothing pipeline with the fixes built on it,
+// bFixAttackISTransition (the player's), and its blend smoothing (bBlendSmoothing, fBlendSmoothness, the noBlendSmoothing
+// and noBlend text keys). The others, the fixes built on the smoothing,
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -29,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <strings.h>
 #include <ctype.h>
 #include <dirent.h>
@@ -2510,6 +2512,8 @@ int fme_knvse_has(const char *name) {
 
 // ---- once a frame (fme.c): text keys, polled conditions, movement events ----
 static void fixes_frame(void);
+static void fix_trace(const char *what, const char *fmt, ...);
+static uint32_t blend_frame, blend_stats[4], blend_makes, blend_evicts, blend_updates;   // stats: kept fading, left after fading, smoothed updates
 void fme_knvse_frame(void) {
     if (!fx) fx = fme_api();
     if (!main_known) {
@@ -2523,6 +2527,15 @@ void fme_knvse_frame(void) {
     poll_frame();
     moves_frame();
     fixes_frame();
+    if (++blend_frame % 600 == 0) {
+        static double t0;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        double t = ts.tv_sec + ts.tv_nsec / 1e9;
+        fix_trace("BlendSmoothing", "kept fading %u, left after fading or coming back %u (%u late), smoothed updates %u, records made %u (%u over others), updates %u; %.1f fps",
+                  blend_stats[0], blend_stats[1], blend_stats[3], blend_stats[2], blend_makes, blend_evicts, blend_updates, t0 > 0 ? 600 / (t - t0) : 0.0);
+        t0 = t;
+    }
 }
 // a save loaded: the actors' animation data are new
 void fme_knvse_on_load(void) {
@@ -2538,7 +2551,7 @@ void fme_knvse_on_load(void) {
 
 // ---- engine fixes: kNVSE's [Anim Fixes] / [Blend Fixes] / [Engine Fixes] settings, written here at the same game
 // sites (hooks.txt). Each one is on while its setting is (GetkNVSESetting / SetkNVSESetting / kNVSE.ini), and changes
-// take effect at once. The blend smoothing pipeline and the fixes built on it are not written.
+// take effect at once. The fixes built on kNVSE's blend smoothing (its weapon hand blend, parent switch, transitions) are not written.
 static int fix_on(Setting **cache, const char *name) {
     if (!*cache) *cache = setting_named(name);
     return *cache && (*cache)->v != 0;
@@ -3324,4 +3337,278 @@ static void fixes_frame(void) {
     groups_init();
     if (stance) fix_weapon_stance(pl, ad3);
     if (is) fix_attack_is(pl, ad3);
+}
+
+// ---- bBlendSmoothing / fBlendSmoothness: a bone's pose made from several animations is a weighted sum. Its weights
+// (the "normalized weights" of the bone's NiBlendTransformInterpolator) jump whenever animations are added or dropped at
+// once (a jump loop switched to its landing, an attack cut off by a reload, a sequence stopped in the middle of its
+// ease-out), and then the bone snaps. Here each bone's weights are followed from one update to the next: a jump becomes
+// an offset that dies away over FADE seconds, so the pose left behind fades instead. An animation the game takes out of
+// a blend while it still shows stays there at no weight until it has faded, and leaves then. fBlendSmoothness (0..1)
+// also slows that share of every blend in progress. Animations with a noBlendSmoothing or noBlend text key aren't
+// smoothed. Our own design: the per-bone state is kept in a table here, not on the bones.
+#define BLEND_XFORM_VTBL 0x0109750cu   // NiBlendTransformInterpolator
+#define BL_ITEMS(b) rds32((b) + 0x14)  // {interp, weight, normalized weight, priority +0xc, ease spinner +0x10, time}
+#define BL_ITEM(b, i) (BL_ITEMS(b) + 0x18u * (unsigned)(i))
+#define BL_SIZE(b) rds8((b) + 0xd)
+#define BL_COUNT(b) rds8((b) + 0xe)
+#define PRIO_NONE 0x80u                // Gamebryo's invalid priority: what a fading item is given
+#define FADE 0.075f                    // seconds for an absorbed jump to die away (to about a third)
+#define MAX_BITEMS 8
+typedef struct {
+    uint32_t interp;
+    float calc, smooth, offset;   // computed and blended weights last time (calc < 0: not blended), offset absorbing jumps
+    float w, spin;                // the item's own weight and ease spinner last time (w < 0: none)
+    float since;                  // fading since this time (< 0: not fading)
+} BItem;
+typedef struct {
+    uint32_t blend, sig, frame;
+    float time;
+    int n;
+    BItem it[MAX_BITEMS];
+} BRec;
+#define NBREC 32768u
+static BRec *brecs;
+static pthread_mutex_t brec_locks[64];
+static pthread_once_t brec_once = PTHREAD_ONCE_INIT;
+static void brec_init(void) {
+    brecs = calloc(NBREC, sizeof *brecs);
+    for (int i = 0; i < 64; i++) pthread_mutex_init(&brec_locks[i], NULL);
+}
+static unsigned brec_slot(uint32_t b) {
+    return ((b >> 4) * 0x9e3779b1u) >> 17;   // 15 bits
+}
+// the record for a blend, made if asked (an old one taken over); the lock of its stripe held on return when found
+static BRec *brec_get(uint32_t b, int make, pthread_mutex_t **lk) {
+    pthread_once(&brec_once, brec_init);
+    if (!brecs) return NULL;
+    unsigned s = brec_slot(b);
+    *lk = &brec_locks[(s >> 2) & 63];
+    pthread_mutex_lock(*lk);
+    for (unsigned k = 0; k < 4; k++) {   // the four slots of a probe share a stripe: same s & ~3
+        BRec *r = &brecs[(s & ~3u) | k];
+        if (r->blend == b) return r->frame = blend_frame, r;
+    }
+    if (make) {
+        BRec *old = NULL;
+        for (unsigned k = 0; k < 4; k++) {
+            BRec *r = &brecs[(s & ~3u) | k];
+            if (!old || r->frame < old->frame) old = r;
+        }
+        if (old->blend) __atomic_add_fetch(&blend_evicts, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&blend_makes, 1, __ATOMIC_RELAXED);
+        memset(old, 0, sizeof *old);
+        old->blend = b, old->frame = blend_frame, old->time = -1;
+        return old;
+    }
+    pthread_mutex_unlock(*lk);
+    return NULL;
+}
+static int blend_on(void) {
+    return FIX_ON("bBlendSmoothing");
+}
+static int is_xform_blend(uint32_t b) {
+    return b >= 0x10000 && rds32(b) == BLEND_XFORM_VTBL && BL_ITEMS(b) >= 0x10000;
+}
+static int item_fading(uint32_t it) {
+    return rds8(it + 0xc) == PRIO_NONE && rdsf(it + 4) == 0;
+}
+static void compute_highs(uint32_t b) {   // the two highest priorities among the items still in use
+    int hi = -128, next = -128;
+    for (unsigned i = 0; i < BL_SIZE(b); i++) {
+        uint32_t it = BL_ITEM(b, i);
+        int p = (int8_t)rds8(it + 0xc);
+        if (!rds32(it) || p == -128) continue;
+        if (p > hi) next = hi, hi = p;
+        else if (p < hi && p > next) next = p;
+    }
+    wrs8(b + 0x10, (uint8_t)hi);
+    wrs8(b + 0x11, (uint8_t)next);
+}
+static void blend_remove(uint32_t b, unsigned i) {   // the game's RemoveInterpInfo (virtual +0xe0)
+    uint32_t a[1] = {i};
+    fx->call_this(rds32(rds32(b) + 0xe0), b, 1, a);
+}
+// sequences with noBlendSmoothing / noBlend: the interpolators they attach, which then turn smoothing off for the bone
+static uint32_t noblend_interps[1024];
+static int noblend_n;
+static pthread_mutex_t noblend_lock = PTHREAD_MUTEX_INITIALIZER;
+static int seq_noblend(uint32_t seq) {
+    uint32_t arr;
+    int n = seq >= 0x10000 ? kf_keys(seq, &arr) : 0;
+    for (int i = 0; i < n; i++) {
+        const char *t = gp(rds32(arr + 8 * i + 4));
+        if (t && (strcasestr(t, "noBlendSmoothing") || strcasestr(t, "noBlend"))) return 1;
+    }
+    return 0;
+}
+static int interp_noblend(uint32_t interp) {
+    if (!noblend_n) return 0;
+    int r = 0;
+    pthread_mutex_lock(&noblend_lock);
+    for (int i = 0; i < noblend_n && !r; i++) r = noblend_interps[i] == interp;
+    pthread_mutex_unlock(&noblend_lock);
+    return r;
+}
+// NiControllerSequence::AttachInterpolators, before each AddInterpInfo (0xa30948): an interpolator still fading in this
+// blend from an earlier detach leaves it first, so it isn't in it twice. Its smoothing state stays.
+void fme_knvse_blend_attach(uint32_t b, uint32_t interp, uint32_t seq) {
+    if (!is_xform_blend(b) || !interp) return;
+    if (!fx) fx = fme_api();
+    for (unsigned i = 0; i < BL_SIZE(b); i++) {
+        uint32_t it = BL_ITEM(b, i);
+        if (rds32(it) == interp && item_fading(it)) {
+            blend_remove(b, i);
+            __atomic_add_fetch(&blend_stats[1], 1, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+    if (blend_on() && seq_noblend(seq)) {
+        pthread_mutex_lock(&noblend_lock);
+        int k;
+        for (k = 0; k < noblend_n && noblend_interps[k] != interp; k++) {}
+        if (k == noblend_n) {
+            if (noblend_n == 1024) noblend_n = 0;
+            noblend_interps[noblend_n++] = interp;
+        }
+        pthread_mutex_unlock(&noblend_lock);
+    }
+}
+// NiControllerSequence::DetachInterpolators, before each RemoveInterpInfo (0xa30562): an item that still shows stays,
+// at no weight and below every priority, and fades. 1: the removal is skipped.
+int fme_knvse_blend_detach(uint32_t b, uint32_t idx) {
+    idx &= 0xff;
+    if (!is_xform_blend(b) || idx >= BL_SIZE(b) || !blend_on()) return 0;
+    uint32_t it = BL_ITEM(b, idx), interp = rds32(it);
+    if (!interp || item_fading(it)) return 0;
+    pthread_mutex_t *lk;
+    BRec *r = brec_get(b, 0, &lk);
+    if (!r) return 0;
+    int keep = 0;
+    for (int i = 0; i < r->n; i++)
+        if (r->it[i].interp == interp) keep = r->it[i].smooth > 0.001f;
+    pthread_mutex_unlock(lk);
+    if (!keep) return 0;
+    __atomic_add_fetch(&blend_stats[0], 1, __ATOMIC_RELAXED);
+    wrsf(it + 4, 0);
+    wrs8(it + 0xc, PRIO_NONE);
+    compute_highs(b);
+    wrs8(b + 0xc, rds8(b + 0xc) | 4);   // weights to be computed again
+    return 1;
+}
+// NiBlendTransformInterpolator::Update, at its start (0xa41110): faded items leave; with nothing else left, they all do.
+// One item: the game uses it alone, at full weight. Several: the weights computed last time are put back, since the game
+// keeps its normalized weights when no weight changed, and those now hold the smoothed ones.
+void fme_knvse_blend_update(uint32_t b) {
+    if (!is_xform_blend(b)) return;
+    __atomic_add_fetch(&blend_updates, 1, __ATOMIC_RELAXED);
+    if (!fx) fx = fme_api();
+    unsigned size = BL_SIZE(b), live = 0, fading = 0;
+    for (unsigned i = 0; i < size; i++) {
+        uint32_t it = BL_ITEM(b, i);
+        if (!rds32(it)) continue;
+        if (item_fading(it)) fading++;
+        else live++;
+    }
+    pthread_mutex_t *lk;
+    BRec *r = brec_get(b, BL_COUNT(b) == 1 && blend_on(), &lk);
+    if (fading) {
+        int on = blend_on();
+        for (unsigned i = 0; i < size; i++) {
+            uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+            if (!interp || !item_fading(it)) continue;
+            float sm = 0;
+            int late = 0;
+            for (int k = 0; r && k < r->n; k++)
+                if (r->it[k].interp == interp) sm = r->it[k].smooth, late = r->it[k].since >= 0 && r->time - r->it[k].since > 1;
+            if (BL_COUNT(b) > MAX_BITEMS) sm = 0;   // not smoothed: nothing fades
+            if (late) __atomic_add_fetch(&blend_stats[3], 1, __ATOMIC_RELAXED);
+            if (!live || !on || sm <= 0 || late) blend_remove(b, i), __atomic_add_fetch(&blend_stats[1], 1, __ATOMIC_RELAXED);
+        }
+    }
+    if (!r) return;
+    if (BL_COUNT(b) == 1) {
+        uint32_t it = BL_ITEM(b, rds8(b + 0xf)), interp = rds32(it);
+        BItem one = {interp, 1, 1, 0, rdsf(it + 4), rdsf(it + 0x10), -1};
+        r->n = 1, r->it[0] = one;
+        r->sig = interp * 0x9e3779b1u + rds8(it + 0xc);
+    } else
+        for (unsigned i = 0; i < size; i++) {
+            uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+            for (int k = 0; interp && k < r->n; k++)
+                if (r->it[k].interp == interp && r->it[k].calc >= 0) wrsf(it + 8, r->it[k].calc);
+        }
+    pthread_mutex_unlock(lk);
+}
+// after ComputeNormalizedWeights (0xa4114c): the smoothing itself
+void fme_knvse_blend_smooth(uint32_t b, float time) {
+    if (!is_xform_blend(b) || !blend_on()) return;
+    unsigned size = BL_SIZE(b);
+    if (BL_COUNT(b) < 2 || BL_COUNT(b) > MAX_BITEMS) return;
+    pthread_mutex_t *lk;
+    BRec *r = brec_get(b, 1, &lk);
+    if (!r) return;
+    float dt = r->time >= 0 && time >= r->time ? time - r->time : 1.0f / 60;
+    r->time = time;
+    BItem now[MAX_BITEMS];
+    uint32_t at[MAX_BITEMS];
+    int n = 0, off = 0;
+    uint32_t sig = 0;
+    float input = 0;
+    for (unsigned i = 0; i < size && n < MAX_BITEMS; i++) {
+        uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+        if (!interp) continue;
+        BItem x = {interp, -1, 0, 0, -1, 0, -1};
+        for (int k = 0; k < r->n; k++)
+            if (r->it[k].interp == interp) x = r->it[k];
+        if (item_fading(it)) {
+            if (x.since < 0) x.since = time;
+        } else {
+            x.since = -1;
+            float w = rdsf(it + 4), s = rdsf(it + 0x10);
+            if (x.w >= 0) input = fmaxf(input, fabsf(w - x.w) + fabsf(s - x.spin));
+            x.w = w, x.spin = s;
+            sig += interp * 0x9e3779b1u + rds8(it + 0xc) * 0x85ebca77u;
+            if (interp_noblend(interp)) off = 1;
+        }
+        at[n] = it, now[n++] = x;
+    }
+    int changed = sig != r->sig;
+    r->sig = sig;
+    __atomic_add_fetch(&blend_stats[2], 1, __ATOMIC_RELAXED);
+    float moved = 0, before = 0;
+    for (int i = 0; i < n; i++) {
+        float last = now[i].calc < 0 ? 0 : now[i].calc;
+        moved += fabsf(rdsf(at[i] + 8) - last);
+        before += last;
+    }
+    moved *= 0.5f;   // what changed hands
+    float take = 0;
+    if (!off && before >= 0.001f) {
+        // a jump: other items, or the weights swinging much faster than any item's own weight or ease moves
+        if (changed || (moved > 0.02f && moved > 3 * input)) take = 1;
+        else {
+            static Setting *smooth_s;
+            if (!smooth_s) smooth_s = setting_named("fBlendSmoothness");
+            float sm = smooth_s ? (float)smooth_s->v : 0;
+            if (sm > 0 && input * 0.08f <= dt) take = sm > 1 ? 1 : sm;   // not the one-frame cuts of attacks
+        }
+    }
+    float decay = expf(-dt / FADE);
+    for (int i = 0; i < n; i++) {
+        float calc = rdsf(at[i] + 8), last = now[i].calc < 0 ? 0 : now[i].calc;
+        float o = off ? 0 : (now[i].offset + take * (last - calc)) * decay;
+        if (fabsf(o) < 0.001f) o = 0;
+        float sm = calc + o;
+        if (sm < 0.001f) sm = 0;
+        now[i].calc = calc, now[i].offset = o, now[i].smooth = sm;
+        wrsf(at[i] + 8, sm);
+    }
+    r->n = n;
+    memcpy(r->it, now, sizeof now[0] * (size_t)n);
+    pthread_mutex_unlock(lk);
+    if (take == 1) {
+        static int cnt;
+        if (cnt++ < 20) fix_trace("BlendSmoothing", "blend %08X: %d items, %.2f of the weight jumped", b, n, moved);
+    }
 }

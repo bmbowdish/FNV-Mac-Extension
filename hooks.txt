@@ -184,3 +184,8 @@ a3a62c { void fme_knvse_accum_calc_after(uint32_t); fme_knvse_accum_calc_after(R
 491c78 { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0xffffff60u), R_eax); }
 494bed { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0x8u), R_eax); }
 494c0e { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0x8u), R_eax); }
+# kNVSE bBlendSmoothing: sequences leaving a bone's blend fade; the bone's normalized weights are smoothed
+a30562 { int fme_knvse_blend_detach(uint32_t, uint32_t); if (fme_knvse_blend_detach(R_ecx, R_eax)) goto L_a3056d; }
+a30948 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_blend_attach(uint32_t, uint32_t, uint32_t); fme_knvse_blend_attach(R_ecx, R_eax, R_edi); c->esp = e_; }
+a41110 { void fme_knvse_blend_update(uint32_t); fme_knvse_blend_update(R_ecx); }
+a4114c { void fme_knvse_blend_smooth(uint32_t, float); fme_knvse_blend_smooth(R_esi, rdsf(R_esp + 8)); }

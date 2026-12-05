@@ -24,8 +24,9 @@ extender load as they are. Mods are never modified.
   `bFixIdleStrafing`, `bFixBlendAnimMultipliers`, `bFixLoopingReloads`, `bFixReloadStartAllowReloadTweak`,
   `bFixAimUpDownVariants`, `bFixWrongAnimName`, `bFixShortGaitBlend`, `bFixModReloadAnims`,
   `bFixBlendSamePriority`, `bFixEndKeyTimeShorterThanStopTime`, `bFixRootMotionAfterMovement`,
-  `bFixAccumRootBlend`, and for the player `bFixWeaponStance` and `bFixAttackISTransition`. Not done yet: its other engine fixes, the
-  blend smoothing pipeline and the fixes built on it, additive animations,
+  `bFixAccumRootBlend`, and for the player `bFixWeaponStance` and `bFixAttackISTransition`; and its blend smoothing (`bBlendSmoothing`,
+  `fBlendSmoothness`, the `noBlendSmoothing` / `noBlend` text keys). Not done yet: its other engine fixes, the
+  fixes built on the smoothing, additive animations,
   interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
   `ForceFireWeapon`...), `_start` / `_stop` transitions, KF files inside BSA archives, and its exports for other
   plugins.
