@@ -17,7 +17,8 @@
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
 // bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, bFixNPCLoopingReloads, and its blend smoothing (bBlendSmoothing,
 // fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose, bFixSpineBlendBug,
-// bFixOverlappingBlends and bMovementTransitions (the player's _start / _stop clips, in the third person view). The others
+// bFixOverlappingBlends, bMovementTransitions (the player's _start / _stop clips, in the third person view) and
+// bAimTransitions (the player's aim-in-the-sights _start / _stop clips). The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -1001,6 +1002,9 @@ static uint32_t load_kf(const char *path) {
     uint32_t gpath = gstrdup(path), kf = fx->call_this(FNV_LOAD_KF, ml, 1, &gpath);
     gfree(gpath);
     if (kf && !kf_seq(kf)) kf = 0;   // no sequence in it
+    // a reference of ours on the KF's sequence: LoadAnimation gives an actor the KF's own sequence when nothing else
+    // refers to it (NiRefObject count +4 at 1), leaving no template for the next actor; with ours it always clones
+    if (kf) wrs32(kf_seq(kf) + 4, rds32(kf_seq(kf) + 4) + 1);
     if (!kf) {
         static int w;
         if (w++ < 50) fx->log("kNVSE: can't load %s", path);
@@ -1035,7 +1039,9 @@ static uint32_t map_entry(uint32_t map, uint32_t key) {
 static uint32_t actor_sequence(uint32_t ad, const char *path) {
     uint32_t kf = load_kf(path);
     if (!kf || !ad) return 0;
-    uint32_t kseq = kf_seq(kf), name = rds32(kseq + 8), mgr = AD_MGR(ad);
+    uint32_t kseq = kf_seq(kf);
+    if (!kseq) return 0;
+    uint32_t name = rds32(kseq + 8), mgr = AD_MGR(ad);
     static int tr = -1;
     if (tr < 0) tr = getenv("FME_TRACE_KNVSE") != NULL;
     if (tr) fx->log("kNVSE: attach %s: kf %08X seq %08X name %08X mgr %08X map %08X", path, kf, kseq, name, mgr, AD_MAP(ad));
@@ -3370,9 +3376,11 @@ static void fix_attack_is(uint32_t pl, uint32_t ad3) {
     set_action_seq(pl, seq, AD_SEQ(ad3, 4));
 }
 // once a frame, outside menus
+static void aim_transitions_frame(uint32_t pl);
 static void fixes_frame(void) {
     uint32_t pl = player(), im = rds32(0x011d8a80u);
     if (!pl || (im && rds8(im + 0xc) == 2)) return;
+    aim_transitions_frame(pl);
     int stance = FIX_ON("bFixWeaponStance"), is = FIX_ON("bFixAttackISTransition");
     if (!stance && !is) return;
     uint32_t ad3 = anim_data_3rd(pl);
@@ -4298,4 +4306,171 @@ uint32_t fme_knvse_mt_root_state(uint32_t seq, uint32_t state) {
         on = rds32(mtrans[i].seq + 0x40) == mgr && SEQ_STATE(mtrans[i].seq) != 0;
     pthread_mutex_unlock(&mt_lock);
     return on ? 1 : state;
+}
+
+// ---- bAimTransitions (with blend smoothing and bFixSpineBlendBug): the player's _start / _stop clips of an aim in
+// the sights group (1hpaimis_start.kf: hip to sights, 1hpaimis_stop.kf: sights to hip). Switching between the aim
+// and the aim in the sights (AnimData::TransitionToSequence, 0x4949a0) plays the clip instead, under the aim group
+// asked for. Switching back while it plays: the other clip takes over from the point the weapon has reached, or
+// without one the clip plays backwards. Once the clip is where the aim wanted has the weapon (or the aim wanted
+// changes), the weapon section is blended out and the game starts that aim, as from any other animation. Firing waits
+// while a clip plays (Actor::FiresWeapon's aim state test, 0x894388).
+#define FNV_BLEND_OUT 0x004994f0u   // AnimData::BlendOut(section, bool) (thiscall)
+typedef struct {
+    uint32_t ad, seq;
+    int kind, rev;
+} AimClip;
+static AimClip aclips[8];
+static int naclips;
+static pthread_mutex_t ac_lock = PTHREAD_MUTEX_INITIALIZER;
+static int at_on(void) {
+    return FIX_ON("bAimTransitions") && FIX_ON("bFixSpineBlendBug") && blend_on();
+}
+static int ac_get(uint32_t seq, int *rev) {
+    if (!seq || !naclips) return 0;
+    int k = 0;
+    pthread_mutex_lock(&ac_lock);
+    for (int i = 0; i < naclips; i++) {
+        AimClip *a = &aclips[i];
+        if (SEQ_STATE(a->seq) == 0 && AD_SEQ(a->ad, 4) != a->seq) {
+            aclips[i--] = aclips[--naclips];
+            continue;
+        }
+        if (a->seq == seq) {
+            k = a->kind;
+            if (rev) *rev = a->rev;
+        }
+    }
+    pthread_mutex_unlock(&ac_lock);
+    return k;
+}
+static void ac_set(uint32_t ad, uint32_t seq, int kind, int rev) {
+    pthread_mutex_lock(&ac_lock);
+    int i;
+    for (i = 0; i < naclips && aclips[i].seq != seq; i++)
+        ;
+    if (i == naclips && naclips < 8) naclips++;
+    if (i < 8) aclips[i] = (AimClip){ad, seq, kind, rev};
+    pthread_mutex_unlock(&ac_lock);
+}
+static int aim_base(unsigned g) {   // 1 Aim, 2 AimIS
+    static int aim = -2, aimis;
+    if (aim == -2) groups_init(), aim = group_named("Aim"), aimis = group_named("AimIS");
+    if (g == 0xffff || aim < 0) return 0;
+    return (int)(g & 0xff) == aim ? 1 : (int)(g & 0xff) == aimis ? 2 : 0;
+}
+static int at_player(uint32_t ad) {
+    uint32_t a = ad ? AD_ACTOR(ad) : 0;
+    return a && a == player() && (ad == anim_data_3rd(a) || ad == anim_data_1st());
+}
+static float clip_time(uint32_t ad, uint32_t clip) {
+    return rdsf(clip + 0x48) + rdsf(ad + 0xd0);
+}
+static float clip_clamped(uint32_t ad, uint32_t clip) {
+    float t = clip_time(ad, clip), b = rdsf(clip + 0x2c), e = rdsf(clip + 0x30);
+    return t < b ? b : t > e ? e : t;
+}
+static void clip_set_time(uint32_t ad, uint32_t clip, float t) {
+    wrsf(clip + 0x48, t - rdsf(ad + 0xd0));
+    wrsf(clip + 0x34, t), wrsf(clip + 0x38, t), wrsf(clip + 0x3c, t);
+}
+static int heads_to_sights(int kind, int rev) {
+    return (kind == K_START) != (rev != 0);
+}
+static float sights_progress(uint32_t ad, uint32_t clip, int kind) {
+    float b = rdsf(clip + 0x2c), e = rdsf(clip + 0x30), f = e > b ? (clip_clamped(ad, clip) - b) / (e - b) : 1;
+    return kind == K_START ? f : 1 - f;
+}
+static int clip_at_end(uint32_t ad, uint32_t clip, int rev) {
+    float t = clip_time(ad, clip);
+    return rev ? t <= rdsf(clip + 0x2c) + 1e-4f : t >= rdsf(clip + 0x30) - 1e-4f;
+}
+static void aim_make_current(uint32_t ad, uint32_t seq, unsigned group) {
+    wrs32(ad + 0xe0 + 4 * 4, seq);
+    wrs16(ad + 0x4c + 2 * 4, (uint16_t)group);
+    wrs32(ad + 0x5c + 4 * 4, 0);
+    uint32_t a = AD_ACTOR(ad), proc = rds32(a + 0x68);
+    if (!ad_is_1st(ad) && proc && rds32(proc + 0x28) == 0) wrs32(proc + 0x1c4, seq);   // the aim weighted by pitch
+}
+static int aim_play(uint32_t ad, uint32_t clip, int kind, uint32_t from, float fraction, unsigned group) {
+    if (!clip || SEQ_STATE(clip) != 0) return 0;
+    if (!fx) fx = fme_api();
+    float b = rdsf(clip + 0x2c), e = rdsf(clip + 0x30), blend = group_blend_in(clip);
+    uint32_t mgr = AD_MGR(ad), q[6] = {clip, 0, 1, fbits(rdsf(clip + 0x1c)), fbits(blend), 0};
+    if (!(fx->call_this(FNV_MGR_ACTIVATE, mgr, 6, q) & 0xff)) return 0;
+    if (from && (SEQ_STATE(from) == 1 || SEQ_STATE(from) == 2)) {
+        uint32_t d[2] = {from, fbits(blend)};
+        fx->call_this(FNV_MGR_DEACTIVATE, mgr, 2, d);
+    }
+    clip_set_time(ad, clip, b + fraction * (e - b));
+    ac_set(ad, clip, kind, 0);
+    aim_make_current(ad, clip, group);
+    static int n;
+    if (n++ < 20)
+        fix_trace("AimTransitions", "%s from %.2f of its length, after %s", SEQ_NAME(clip), fraction, from ? SEQ_NAME(from) : "-");
+    return 1;
+}
+// TransitionToSequence to an aim or an aim in the sights: the clip that plays instead, or 0
+uint32_t fme_knvse_aim_switch(uint32_t ad, uint32_t to) {
+    if (!to || !at_player(ad) || !at_on()) return 0;
+    unsigned group = SEQ_GROUP(to);
+    int tb = aim_base(group);
+    uint32_t from = AD_SEQ(ad, 4);
+    if (!tb || !from || from == to) return 0;
+    int to_sights = tb == 2, rev = 0, k = ac_get(from, &rev);
+    if (k) {
+        if (heads_to_sights(k, rev) == to_sights) {
+            if (clip_at_end(ad, from, rev)) return 0;   // there: the aim starts as after any other animation
+            wrs16(ad + 0x4c + 2 * 4, (uint16_t)group);
+            return from;
+        }
+        float prog = sights_progress(ad, from, k);
+        int nk = to_sights ? K_START : K_STOP;
+        uint32_t other = mt_clip(ad, SEQ_GROUP(from), nk);
+        if (other && other != from && aim_play(ad, other, nk, from, to_sights ? prog : 1 - prog, group)) return other;
+        clip_set_time(ad, from, clip_clamped(ad, from));   // back the way it came
+        ac_set(ad, from, k, !rev);
+        wrs16(ad + 0x4c + 2 * 4, (uint16_t)group);
+        return from;
+    }
+    if (aim_base(SEQ_GROUP(from)) != (to_sights ? 1 : 2)) return 0;
+    int kind = to_sights ? K_START : K_STOP;
+    uint32_t clip = mt_clip(ad, to_sights ? group : SEQ_GROUP(from), kind);
+    return clip && clip != from && aim_play(ad, clip, kind, from, 0, group) ? clip : 0;
+}
+// every frame: a clip that is where the aim wanted has the weapon, or heads the other way, makes way for that aim
+static void aim_transitions_frame(uint32_t pl) {
+    if (!naclips || !at_on()) return;
+    uint32_t proc = rds32(pl + 0x68);
+    if (!proc || rds32(proc + 0x28) != 0) return;
+    int aiming = rds8(proc + 0x228) != 0;
+    uint32_t ads[2] = {anim_data_3rd(pl), anim_data_1st()};
+    for (int i = 0; i < 2; i++) {
+        uint32_t ad = ads[i], clip = ad ? AD_SEQ(ad, 4) : 0;
+        int rev = 0, k = ac_get(clip, &rev), st = clip ? (int)SEQ_STATE(clip) : 0;
+        if (!k || st == 0 || st == 3) continue;
+        if (heads_to_sights(k, rev) != aiming || clip_at_end(ad, clip, rev)) {
+            uint32_t a[2] = {4, 0};
+            fx->call_this(FNV_BLEND_OUT, ad, 2, a);
+        }
+    }
+}
+// Animation::Update, a section's clock (0x491b1b): a clip played backwards runs back as fast as it would run forward
+void fme_knvse_aim_clock(uint32_t ad, uint32_t seq, uint32_t step_bits) {
+    if (!naclips || !ad || seq != AD_SEQ(ad, 4)) return;
+    float step;
+    memcpy(&step, &step_bits, 4);
+    pthread_mutex_lock(&ac_lock);
+    for (int i = 0; i < naclips; i++)
+        if (aclips[i].ad == ad && aclips[i].rev && SEQ_STATE(aclips[i].seq) != 0 && rdsf(aclips[i].seq + 0x48) > -1e30f)
+            wrsf(aclips[i].seq + 0x48, rdsf(aclips[i].seq + 0x48) - 2 * step);
+    pthread_mutex_unlock(&ac_lock);
+}
+// Actor::FiresWeapon's test that the aim has blended in: not while a clip plays in the view's skeleton
+uint32_t fme_knvse_aim_fire_state(uint32_t seq, uint32_t state) {
+    if (!naclips || !seq) return state;
+    uint32_t pl = player(), ad3 = pl ? anim_data_3rd(pl) : 0, ad1 = anim_data_1st(), mgr = rds32(seq + 0x40);
+    if (!pl || !mgr || (mgr != (ad3 ? AD_MGR(ad3) : 0) && mgr != (ad1 ? AD_MGR(ad1) : 0))) return state;
+    uint32_t view = player_in_1st() ? ad1 : ad3;
+    return view && ac_get(AD_SEQ(view, 4), NULL) ? 2 : state;
 }

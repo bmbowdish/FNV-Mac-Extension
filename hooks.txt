@@ -180,7 +180,7 @@ a393c0 { int fme_knvse_accum_remove(CPU *, uint32_t); if (fme_knvse_accum_remove
 a3a627 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_accum_calc_before(CPU *, uint32_t); fme_knvse_accum_calc_before(c, R_ecx); c->esp = e_; }
 a3a62c { void fme_knvse_accum_calc_after(uint32_t); fme_knvse_accum_calc_after(R_esi); }
 # kNVSE bFixAttackISTransition / bFixWeaponStance: a variant switched to mid-ease-in counts as playing when its source would have
-491b20 { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0xffffff60u), R_eax); }
+491b20 { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0xffffff60u), R_eax); void fme_knvse_aim_clock(uint32_t, uint32_t, uint32_t); fme_knvse_aim_clock(rd32(R_ebp + 0xfffffe74u), rd32(R_ebp + 0xffffff60u), rd32(R_ebp + 0xffffffa4u)); }
 491c78 { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0xffffff60u), R_eax); }
 494bed { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0x8u), R_eax); }
 494c0e { uint32_t fme_knvse_variant_state(uint32_t, uint32_t); R_eax = fme_knvse_variant_state(rd32(R_ebp + 0x8u), R_eax); }
@@ -204,8 +204,10 @@ a2f800 { if (rd32(R_esp) == 0x4953e4u) { int fme_knvse_blend_from_pose(uint32_t,
 8babfb { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_knvse_npc_loop_end(uint32_t, uint32_t); int r_ = fme_knvse_npc_loop_end(rd32(R_ebp + 0xffffff60u), rd32(R_ebp + 0xffffffbcu)); c->esp = e_; c->ebp = b_; if (r_) { R_esp += 16; goto L_8bacd2; } }
 # kNVSE bFixSpineBlendBug: aim up / down layers aren't ended by BlendOut; aims cross-fade within their section
 4996e7 { int fme_knvse_spine_skip_clear(void); if (fme_knvse_spine_skip_clear()) goto L_499709; }
-4949a0 { int fme_knvse_aim_start(uint32_t, uint32_t, int); if (fme_knvse_aim_start(R_ecx, rd32(R_esp + 4), (int)rd32(R_esp + 12))) { R_eax = rd32(R_esp + 4); R_esp += 16; return; } }
+4949a0 { uint32_t e_ = c->esp; c->esp = R_esp; uint32_t fme_knvse_aim_switch(uint32_t, uint32_t); uint32_t r_ = fme_knvse_aim_switch(R_ecx, rd32(R_esp + 4)); c->esp = e_; if (r_) { R_eax = r_; R_esp += 16; return; } int fme_knvse_aim_start(uint32_t, uint32_t, int); if (fme_knvse_aim_start(R_ecx, rd32(R_esp + 4), (int)rd32(R_esp + 12))) { R_eax = rd32(R_esp + 4); R_esp += 16; return; } }
 # kNVSE bMovementTransitions: the player's start and stop clips (start: in fme_knvse_transition / start_after)
 4994f0 { if (rd32(R_esp) == 0x89773au) { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_mt_blend_out(uint32_t, uint32_t); int r_ = fme_knvse_mt_blend_out(R_ecx, rd32(R_esp + 4)); c->esp = e_; if (r_) { R_esp += 12; return; } } }
 89726a { uint32_t fme_knvse_mt_picked_state(uint32_t, uint32_t); R_eax = fme_knvse_mt_picked_state(R_ecx, R_eax); }
 492e18 { uint32_t fme_knvse_mt_root_state(uint32_t, uint32_t); R_eax = fme_knvse_mt_root_state(R_ecx, R_eax); }
+# kNVSE bAimTransitions: the player's aim clips (switch: at 4949a0 above; clock: at 491b20 above)
+89438d { uint32_t fme_knvse_aim_fire_state(uint32_t, uint32_t); R_eax = fme_knvse_aim_fire_state(R_ecx, R_eax); }

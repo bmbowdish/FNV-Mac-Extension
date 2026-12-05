@@ -27,9 +27,10 @@ extender load as they are. Mods are never modified.
   `bFixAccumRootBlend`, `bFixGaitSwitch`, `bFixMovementMorphKeys`, `bFixNPCLoopingReloads`, and for the player `bFixWeaponStance` and `bFixAttackISTransition`; and its
   blend smoothing (`bBlendSmoothing`, `fBlendSmoothness`, the `noBlendSmoothing` / `noBlend` text keys) with
   `bFixBlendFromPose`, `bFixSpineBlendBug`, `bFixOverlappingBlends` and `bMovementTransitions` (the player's walk and
-  run `_start` / `_stop` clips, in the third person view; not NPCs' path arrivals). Not done yet: its other engine fixes, additive animations,
+  run `_start` / `_stop` clips, in the third person view; not NPCs' path arrivals) and `bAimTransitions` (the player's
+  `aimis_start` / `aimis_stop` clips). Not done yet: its other engine fixes, additive animations,
   interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
-  `ForceFireWeapon`...), aim `_start` / `_stop` transitions, KF files inside BSA archives, and its exports for other
+  `ForceFireWeapon`...), KF files inside BSA archives, and its exports for other
   plugins.
 - NVSE's script language: expressions (`let`, arrays, strings, `ForEach`), user-defined functions and lambdas, with
   its own compiler (`fme_compile.c`, `fme_script.c`).
