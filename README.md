@@ -20,7 +20,10 @@ extender load as they are. Mods are never modified.
   (`folder`, `mod`, `form`, `condition`, `pollCondition`, `priority`, `matchBaseAnimGroup`),
   `kNVSE_overrides.json`, random, `_order_` and up/down variants, the `Script:`, `scriptLine:` and `SoundPath:` text
   keys, the `kNVSE:` movement events, `kNVSE.ini` settings, and its 60 script commands under its own opcodes, so
-  mods that check for kNVSE find it (version 46). Not done yet: its blending fixes, additive animations,
+  mods that check for kNVSE find it (version 46). Seven of its engine fixes, each on while its setting is:
+  `bFixIdleStrafing`, `bFixBlendAnimMultipliers`, `bFixLoopingReloads`, `bFixReloadStartAllowReloadTweak`,
+  `bFixAimUpDownVariants`, `bFixWrongAnimName`, `bFixShortGaitBlend`. Not done yet: its other engine fixes, the
+  blend smoothing pipeline and the fixes built on it, additive animations,
   interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
   `ForceFireWeapon`...), `_start` / `_stop` transitions, KF files inside BSA archives, and its exports for other
   plugins.

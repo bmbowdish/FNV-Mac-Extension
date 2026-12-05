@@ -10,9 +10,11 @@
 //   - its text keys in KF files (Script:, scriptLine:, SoundPath:) and its events for SetEventHandler
 //     (kNVSE:OnMoveFlagsChange, kNVSE:OnSneak ... kNVSE:OnTurnRightEnd).
 // kNVSE's documentation and source were read to learn those interfaces (names, opcodes, parameter types, folder and key
-// conventions) and the game's own functions it calls. None of its code is copied or translated here. Its blend and
-// timing fixes (bBlendSmoothing and the rest) are not written: their settings exist (GetkNVSESetting answers with
-// kNVSE's defaults) but change nothing yet.
+// conventions) and the game's own functions it calls. None of its code is copied or translated here. Some of its
+// engine fixes are written here at the game sites kNVSE patches ("engine fixes", at the end): bFixIdleStrafing,
+// bFixBlendAnimMultipliers, bFixLoopingReloads, bFixReloadStartAllowReloadTweak, bFixAimUpDownVariants,
+// bFixWrongAnimName and bFixShortGaitBlend. The others, and its blend smoothing pipeline with the fixes built on it,
+// are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
 // AnimData::TransitionToSequence (0x4949a0). hooks.txt runs fme_knvse_transition at the four calls kNVSE also takes
@@ -20,6 +22,7 @@
 // place of the game's. A KF is loaded once (ModelLoader::LoadKFModel) and attached to each actor's AnimData the first
 // time it plays there (AnimData::LoadAnimation); the group's entry in the actor's animation map is put back as it was,
 // so the game's own random picks never land on an override when its condition is false.
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2526,4 +2529,240 @@ void fme_knvse_on_load(void) {
     pthread_mutex_lock(&key_lock);
     ntracks = 0;
     pthread_mutex_unlock(&key_lock);
+}
+
+// ---- engine fixes: kNVSE's [Anim Fixes] / [Blend Fixes] / [Engine Fixes] settings, written here at the same game
+// sites (hooks.txt). Each one is on while its setting is (GetkNVSESetting / SetkNVSESetting / kNVSE.ini), and changes
+// take effect at once. The blend smoothing pipeline and the fixes built on it are not written.
+static int fix_on(Setting **cache, const char *name) {
+    if (!*cache) *cache = setting_named(name);
+    return *cache && (*cache)->v != 0;
+}
+#define FIX_ON(name) ({ static Setting *s_; fix_on(&s_, name); })
+static void fix_trace(const char *what, const char *fmt, ...) {   // FME_TRACE_KNVSE: the first few times each fix acts
+    static int tr = -1;
+    if (tr < 0) tr = getenv("FME_TRACE_KNVSE") != NULL;
+    if (!tr) return;
+    char b[400];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    if (!fx) fx = fme_api();
+    fx->log("kNVSE fix %s: %s", what, b);
+}
+
+// bFixIdleStrafing: PlayerCharacter's movement update (0x9ea0c8) leaves out strafing and turning while the player's
+// anim action is an idle (13 or 14). The hook skips that test.
+int fme_knvse_fix_idle_strafe(void) {
+    return FIX_ON("bFixIdleStrafing");
+}
+
+// bFixBlendAnimMultipliers: AnimData::TransitionToSequence (0x4951d2, before it sets the new sequence's time) keeps the
+// group's whole blend time when the animation is sped up (fire rate, reload or equip speed, movement speed), so a fast
+// animation spends much of its length blending. The blend time (local at ebp-0x34) is divided by that speed.
+static float group_speed(uint32_t ad, unsigned base) {
+    static int fwd = -2, turn_r, equip, unequip, counter, rel_a, rel_z;
+    if (fwd == -2) {
+        groups_init();
+        fwd = group_named("Forward"), turn_r = group_named("TurnRight"), equip = group_named("Equip");
+        unequip = group_named("Unequip"), counter = group_named("Counter");
+        rel_a = group_named("ReloadA"), rel_z = group_named("ReloadZ");
+    }
+    if (fwd < 0) return 1;
+    int b = (int)base;
+    if (b >= fwd && b <= turn_r) return rdsf(ad + 0x10c);   // movement speed
+    if (b == equip || b == unequip) return rdsf(ad + 0x11c);   // equip speed
+    if (b > equip && b <= counter) return rdsf(ad + 0x110);   // attacks and aims: fire rate
+    if (rel_a >= 0 && b >= rel_a && b <= rel_z) return rdsf(ad + 0x118);   // reload speed
+    return 1;
+}
+void fme_knvse_fix_blend_mult(CPU *c, uint32_t seq) {
+    if (!FIX_ON("bFixBlendAnimMultipliers")) return;
+    uint32_t ad = rds32(c->ebp - 0x5c), blend = c->ebp - 0x34;
+    unsigned gid = SEQ_GROUP(seq);
+    if (!ad || gid == 0xffff) return;
+    float m = group_speed(ad, gid & 0xff);
+    if (m > 1 && m < 100) {
+        static int n;
+        if (n++ < 20) fix_trace("BlendAnimMultipliers", "%s blend %.3f / %.2f", SEQ_NAME(seq), rdsf(blend), m);
+        wrsf(blend, rdsf(blend) / m);
+    }
+}
+
+// bFixLoopingReloads: the next round of a looping reload (0x8babca for NPCs, 0x948cec for the player) asks
+// AnimData::GetNearestGroupID for a group built from the stance the reload started in, so sneaking or standing up
+// mid-reload picks a variant that doesn't fit (a swim group while crouched). The group asked for is rebuilt from its
+// base group and the actor's current weapon and stance (Actor::GetAnimGroupId).
+void fme_knvse_fix_reload_group(CPU *c, uint32_t ad) {
+    if (!FIX_ON("bFixLoopingReloads") || !ad) return;
+    if (!fx) fx = fme_api();
+    uint32_t actor = AD_ACTOR(ad), wi = is_actor(actor) ? weapon_info(actor) : 0;
+    if (!wi) return;
+    uint32_t arg = c->esp, base = rds32(arg) & 0xff;
+    uint32_t q[4] = {base, wi, 0, ad};
+    uint32_t full = fx->call_this(FNV_ANIM_ACTOR_GROUP, actor, 4, q) & 0xffff;
+    if (full != 0xff && full != 0xffff) {
+        static int n;
+        if (n++ < 20) fix_trace("LoopingReloads", "%08X group %04X -> %04X", FORM_ID(actor), rds32(arg) & 0xffff, full);
+        wrs32(arg, full);
+    }
+}
+
+// bFixReloadStartAllowReloadTweak: the player's reload handling (0x8956be) reads the reload start's time while it is
+// the destination of a transition (state 5), where the game answers with a time that doesn't move, so the reload
+// start stalls (seen with mods that allow reloading during an attack). The sequence's own last time is used then.
+int fme_knvse_fix_reload_start(uint32_t seq, float *t) {
+    if (!seq || rds32(seq + 0x44) != 5 || !FIX_ON("bFixReloadStartAllowReloadTweak")) return 0;
+    *t = rdsf(seq + 0x3c);
+    return 1;
+}
+
+// bFixAimUpDownVariants: AnimSequenceMultiple::GetCorrespondingSequence (0x48f500) finds the aim up / down KF that goes
+// with the playing aim KF. With several KFs for a group (or the same file in two archives) it can return the wrong one,
+// or none. Here the KF is found by its file name: "Up" or "Down" put before the first '_' of the name, else before the
+// extension (2haaim_b.kf -> 2haaimUp_b.kf). No match: the game's own lookup runs.
+int fme_knvse_fix_up_down(CPU *c, uint32_t multiple, uint32_t *out) {
+    if (!FIX_ON("bFixAimUpDownVariants")) return 0;
+    uint32_t seq = rds32(c->esp + 4), layer = rds32(c->esp + 8);
+    const char *name = seq ? SEQ_NAME(seq) : NULL;
+    if (!name || !*name) return 0;
+    const char *b = base_name(name), *ins = strchr(b, '_');
+    if (!ins) ins = strrchr(b, '.');
+    if (!ins) ins = b + strlen(b);
+    const char *add = layer == 5 ? "Up" : layer == 6 ? "Down" : "";
+    char want[300];
+    snprintf(want, sizeof want, "%.*s%s%s", (int)(ins - b), b, add, ins);
+    uint32_t list = rds32(multiple + 4), node = list >= 0x10000 ? rds32(list) : 0;   // DList {first, last, count}
+    for (int i = 0; node >= 0x10000 && i < 256; i++, node = rds32(node)) {   // node {next, prev, data}
+        uint32_t s = rds32(node + 8);
+        const char *n = s >= 0x10000 ? SEQ_NAME(s) : NULL;
+        if (n && !strcasecmp(base_name(n), want)) {
+            static int cnt;
+            if (cnt++ < 20) fix_trace("AimUpDownVariants", "%s -> %s", name, n);
+            *out = s;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// ---- engine fixes applied as a KF loads: KFModel's sequence setup asks the sequence for its name (0x43b838) before the
+// game reads the text keys into its anim group, so text keys and the name fixed there are what the game then uses.
+// Strings are the game's NiFixedStrings: made with NiGlobalStringTable::AddString (0xa5b690, cdecl, the new handle
+// holds one reference) and let go by taking one off the count kept 8 bytes before the text.
+#define FNV_ADD_STRING 0x00a5b690u
+static void fixed_string_set(uint32_t at, const char *text) {
+    uint32_t g = gstrdup(text), h = fx->call(FNV_ADD_STRING, 1, &g), old = rds32(at);
+    gfree(g);
+    if (!h) return;
+    wrs32(at, h);
+    if (old >= 0x10000) __atomic_fetch_sub((uint32_t *)gp(old - 8), 1, __ATOMIC_SEQ_CST);
+}
+static int kf_keys(uint32_t seq, uint32_t *arr) {   // NiTextKeyExtraData at +0x20: count +0xc, keys {time, text} +0x10
+    uint32_t tk = rds32(seq + 0x20);
+    if (tk < 0x10000) return 0;
+    uint32_t n = rds32(tk + 0xc);
+    *arr = rds32(tk + 0x10);
+    return *arr >= 0x10000 && n < 4096 ? (int)n : 0;
+}
+static int kf_no_fix(uint32_t seq) {   // a "noFix" text key: the KF's author wants it as it is
+    uint32_t arr;
+    int n = kf_keys(seq, &arr);
+    for (int i = 0; i < n; i++) {
+        const char *t = gp(rds32(arr + 8 * i + 4));
+        if (t && !strcasecmp(t, "noFix")) return 1;
+    }
+    return 0;
+}
+static void stem_of(const char *path, char *out, size_t cap) {
+    snprintf(out, cap, "%s", base_name(path));
+    char *dot = strrchr(out, '.');
+    if (dot) *dot = 0;
+}
+
+// bFixWrongAnimName: the game names a KF's sequence for its plain anim group ("ReloadA", "Aim", "Idle"); an
+// AnimGroupOverride KF carrying another name ("Take 001", a copy's old name) gets the wrong anim group or none. It is
+// renamed for the group its file name stands for ("2hrreloada_b.kf" -> "ReloadA").
+static int stem_group(const char *stem) {   // like group_of_stem, also with the "mt" of plain animations
+    int g = group_of_stem(stem);
+    if (g < 0 && starts_ci(stem, "mt")) g = group_of_stem(stem + 2);
+    return g;
+}
+static void fix_kf_name(uint32_t seq, const char *path) {
+    if (!FIX_ON("bFixWrongAnimName") || !strcasestr(path, "animgroupoverride")) return;
+    const char *name = SEQ_NAME(seq);
+    char stem[200];
+    stem_of(path, stem, sizeof stem);
+    stem[strcspn(stem, "_ ")] = 0;
+    int g = stem_group(stem);
+    if (g < 0) return;
+    const char *want = group_names[g & 0xff];
+    if (!want[0] || (name && !strcasecmp(name, want))) return;
+    fix_trace("WrongAnimName", "%s: sequence \"%s\" renamed %s", path, name ? name : "", want);
+    fixed_string_set(seq + 8, want);
+}
+
+// bFixShortGaitBlend: walks and runs (Forward ... FastRight) with a Blend / BlendIn / BlendOut text key under 6 frames
+// snap the body and weapon into and out of the gait. Those keys are raised to 6 frames. _start / _stop KFs, which set
+// their own blends, are left alone.
+static void fix_short_gait_blend(uint32_t seq, const char *path) {
+    if (!FIX_ON("bFixShortGaitBlend")) return;
+    static int fwd = -2, fast_r;
+    if (fwd == -2) groups_init(), fwd = group_named("Forward"), fast_r = group_named("FastRight");
+    const char *name = SEQ_NAME(seq);
+    char cut[200], stem[200];
+    snprintf(cut, sizeof cut, "%s", name ? name : "");
+    cut[strcspn(cut, "_ ")] = 0;
+    int g = stem_group(cut);
+    if (g < 0 || fwd < 0 || (g & 0xff) < fwd || (g & 0xff) > fast_r) return;
+    stem_of(path, stem, sizeof stem);
+    if (strcasestr(stem, "_start") || strcasestr(stem, "_stop")) return;
+    uint32_t arr;
+    int n = kf_keys(seq, &arr);
+    static const char *pre[] = {"BlendIn:", "BlendOut:", "Blend:"};
+    for (int i = 0; i < n; i++) {
+        const char *t = gp(rds32(arr + 8 * i + 4));
+        if (!t) continue;
+        char out[1024];
+        size_t o = 0;
+        int changed = 0;
+        for (const char *line = t; *line && o < sizeof out - 16;) {
+            const char *end = strchr(line, '\n');
+            size_t len = end ? (size_t)(end - line) + 1 : strlen(line);
+            int p = -1;
+            for (int k = 0; k < 3 && p < 0; k++)
+                if (!strncasecmp(line, pre[k], strlen(pre[k]))) p = k;
+            size_t num = p >= 0 ? strlen(pre[p]) : 0, num_end = num;
+            if (p >= 0 && num < len && line[num] == ' ') num++, num_end = num;
+            int frames = 0;
+            while (p >= 0 && num_end < len && isdigit((unsigned char)line[num_end])) {
+                if (frames < 6) frames = frames * 10 + (line[num_end] - '0');
+                num_end++;
+            }
+            if (p < 0 || frames == 0 || frames >= 6 || o + len + 4 >= sizeof out) {
+                if (o + len >= sizeof out) break;
+                memcpy(out + o, line, len), o += len;
+            } else {
+                memcpy(out + o, line, num), o += num;
+                out[o++] = '6';
+                memcpy(out + o, line + num_end, len - num_end), o += len - num_end;
+                changed = 1;
+            }
+            line += len;
+        }
+        out[o] = 0;
+        if (changed && o == strlen(out)) {
+            fix_trace("ShortGaitBlend", "%s: \"%s\" -> \"%s\"", path, t, out);
+            fixed_string_set(arr + 8 * i + 4, out);
+        }
+    }
+}
+// the hook: sequence in ecx, the KF's file path is the setup function's first argument
+void fme_knvse_fix_kf_load(CPU *c, uint32_t seq) {
+    if (!fx) fx = fme_api();
+    const char *path = gp(rds32(c->ebp + 8));
+    if (!seq || !path || !rds32(seq + 0x20) || kf_no_fix(seq)) return;
+    fix_kf_name(seq, path);
+    fix_short_gait_blend(seq, path);
 }
