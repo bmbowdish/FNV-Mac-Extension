@@ -16,8 +16,8 @@
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
 // bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, bFixNPCLoopingReloads, and its blend smoothing (bBlendSmoothing,
-// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose, bFixSpineBlendBug and
-// bFixOverlappingBlends. The others
+// fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose, bFixSpineBlendBug,
+// bFixOverlappingBlends and bMovementTransitions (the player's _start / _stop clips, in the third person view). The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -878,7 +878,7 @@ static int set_condition(int si, uint32_t actor) {
     return cc->val > 0;
 }
 // the file to play from a set for this group, or NULL
-static const KFile *from_set(int si, uint32_t ad, uint32_t actor, int group, const char *vanilla_file, int fp) {
+static const KFile *from_set(int si, uint32_t ad, uint32_t actor, int group, const char *vanilla_file, int fp, int kind) {
     Set *s = &sets[si];
     if (!s->enabled || s->fp != fp || !s->nf) return NULL;
     uint8_t mf = weapon_mod_flags(actor);
@@ -886,7 +886,7 @@ static const KFile *from_set(int si, uint32_t ad, uint32_t actor, int group, con
     for (int pass = 0; pass < 2 && !nc; pass++)   // conditional subfolders first, then the set's own files
         for (int i = 0; i < s->nf && nc < 256; i++) {
             const KFile *f = &s->f[i];
-            if (f->off || f->kind != K_NORMAL) continue;
+            if (f->off || f->kind != kind) continue;
             if (pass == 0 ? f->cond == C_NONE : f->cond != C_NONE) continue;
             int match;
             if (f->group < 0)
@@ -902,7 +902,7 @@ static const KFile *from_set(int si, uint32_t ad, uint32_t actor, int group, con
     if (!nc) return NULL;
     if (!set_condition(si, actor)) return NULL;
     int pick;
-    Pick *p = pick_slot(ad, si, group);
+    Pick *p = pick_slot(ad, si, kind ? group | kind << 24 : group);
     int pair;
     if (s->ordered) {
         pick = p->counter % nc;
@@ -926,7 +926,17 @@ typedef struct {
     char path[600];
     int set, poll;
 } Choice;
-static int choose(uint32_t ad, int group, const char *vanilla_file, Choice *out) {
+// whether a set has a file of its own for the group (no conditions asked)
+static int set_has_group(int si, int group) {
+    const Set *s = &sets[si];
+    for (int i = 0; i < s->nf; i++)
+        if (!s->f[i].off && s->f[i].kind == K_NORMAL &&
+            (s->f[i].group == group || (s->match_base && s->f[i].group >= 0 && (s->f[i].group & 0xff) == (group & 0xff))))
+            return 1;
+    return 0;
+}
+// kind K_START / K_STOP: a transition file, from the set that plays the group itself when that set has the group
+static int choose_kind(uint32_t ad, int group, const char *vanilla_file, Choice *out, int kind) {
     uint32_t actor = AD_ACTOR(ad);
     if (!is_actor(actor) || !nentries) return 0;
     int fp = ad_is_1st(ad);
@@ -948,7 +958,8 @@ static int choose(uint32_t ad, int group, const char *vanilla_file, Choice *out)
             if (!n) continue;
             qsort(list, (size_t)n, sizeof *list, rank_cmp);
             for (int i = 0; i < n; i++) {
-                const KFile *f = from_set(list[i], ad, actor, group, vanilla_file, fp);
+                const KFile *f = from_set(list[i], ad, actor, group, vanilla_file, fp, kind);
+                if (!f && kind != K_NORMAL && set_has_group(list[i], group)) return 0;
                 if (f) {
                     snprintf(out->path, sizeof out->path, "%s", f->path);
                     out->set = list[i];
@@ -959,6 +970,9 @@ static int choose(uint32_t ad, int group, const char *vanilla_file, Choice *out)
         }
     }
     return 0;
+}
+static int choose(uint32_t ad, int group, const char *vanilla_file, Choice *out) {
+    return choose_kind(ad, group, vanilla_file, out, K_NORMAL);
 }
 
 // ---- KF files on actors ----
@@ -1028,21 +1042,35 @@ static uint32_t actor_sequence(uint32_t ad, const char *path) {
     uint32_t s = mgr_find(mgr, name);
     if (s) return s;
     uint32_t map = AD_MAP(ad), key = KF_GROUP(kf), e = map_entry(map, key), old = e ? rds32(e + 8) : 0;
-    uint32_t a[2] = {kf, 1};
+    uint32_t a[2] = {kf, 0};   // 0: now, not queued for later (Animation +0x104), as it does with 1 for most groups
     if (tr) fx->log("kNVSE:   group %04X entry %08X old %08X; loading", key, e, old);
+    // a start or stop clip plays once (cycle type 2, Clamp), which LoadAnimation refuses for a movement or turn group
+    // (base groups 3 to 0x10): it loads as a loop and gets its cycle type back
+    const char *bn = base_name(path);
+    uint32_t cyc = rds32(kseq + 0x24);
+    int clamp = cyc == 2 && (key & 0xff) >= 3 && (key & 0xff) <= 0x10 && (strcasestr(bn, "_start") || strcasestr(bn, "_stop"));
+    if (clamp) wrs32(kseq + 0x24, 0);
+    // The game's own entry for the group stays as it is: LoadAnimation would add ours to it (a group with variants)
+    // or replace it, freeing the sequence that plays (a group with one sequence: walks, runs, turns). So its key
+    // is hidden while ours loads into an entry of its own, which is then kept under a key no group has.
+    if (e) wrs32(e + 4, 0xffffu);
     fx->call_this(FNV_ANIM_LOAD, ad, 2, a);
-    s = mgr_find(AD_MGR(ad), name);
-    if (tr) fx->log("kNVSE:   attached: %08X", s);
-    if (s && old) {   // the game's own choice for this group stays as it was
-        uint32_t e2 = map_entry(map, key), now = e2 ? rds32(e2 + 8) : 0;
-        if (now != old && e2)
-            wrs32(e2 + 8, old);
-        else if (now == old && !fx->call_this(rds32(rds32(old) + 0xc), old, 0, NULL))   // a multiple: take ours out
-        {
-            uint32_t ra[2] = {s, 0};
-            fx->call_this(rds32(rds32(old) + 8), old, 2, ra);
+    if (e) {
+        uint32_t e2 = map_entry(map, key);
+        if (e2 && e2 != e) wrs32(e2 + 4, 0xffffu);
+        wrs32(e + 4, key);
+        if (tr) {
+            uint32_t v = e2 && e2 != e ? rds32(e2 + 8) : 0, ia[1] = {0xffffffffu};
+            uint32_t sq = v ? fx->call_this(rds32(rds32(v) + 0x10), v, 1, ia) : 0;
+            fx->log("kNVSE:   new entry %08X base %08X seq %08X name %s owner %08X", e2, v, sq, sq ? SEQ_NAME(sq) : "-", sq ? rds32(sq + 0x40) : 0);
         }
     }
+    s = mgr_find(AD_MGR(ad), name);
+    if (clamp) {
+        wrs32(kseq + 0x24, cyc);
+        if (s) wrs32(s + 0x24, cyc);
+    }
+    if (tr) fx->log("kNVSE:   attached: %08X", s);
     if (!s) {
         static int w;
         if (w++ < 50) fx->log("kNVSE: %s didn't attach to %08X's animations", path, FORM_ID(AD_ACTOR(ad)));
@@ -1330,6 +1358,9 @@ typedef struct {
 static Polled polled[128];
 static int npolled;
 
+uint32_t fme_knvse_mt_start(uint32_t ad, uint32_t dest, unsigned group, int seqtype);
+void fme_knvse_mt_start_after(uint32_t ad);
+uint32_t fme_knvse_mt_root_state(uint32_t seq, uint32_t state);
 // ---- the hook: AnimData::TransitionToSequence(sequence, group, sequence type), ecx the anim data ----
 static int replaying;
 void fme_knvse_transition(CPU *c, uint32_t ad) {
@@ -1373,6 +1404,11 @@ void fme_knvse_transition(CPU *c, uint32_t ad) {
     if (chosen) {
         wrs32(c->esp, chosen);
         dest = chosen;
+    }
+    uint32_t mt = fme_knvse_mt_start(ad, dest, (unsigned)group, seqtype);
+    if (mt != dest) {
+        wrs32(c->esp, mt);
+        dest = mt;
     }
     if (!replaying) {   // what plays now in a polled group
         int i;
@@ -2897,6 +2933,7 @@ void fme_knvse_start_before(CPU *c, uint32_t ad, uint32_t site) {
 void fme_knvse_start_after(CPU *c, uint32_t site) {
     if (nstarts <= 0 || starts[nstarts - 1].site != site || starts[nstarts - 1].esp + 12 != c->esp) return;
     Start s = starts[--nstarts];
+    fme_knvse_mt_start_after(s.ad);
     if (!s.ad || !s.current || !s.dest || s.current == s.dest) return;
     fix_gait_switch(&s);
     if (!FIX_ON("bFixBlendSamePriority")) return;
@@ -3239,6 +3276,7 @@ static int to_variant(uint32_t ad, uint32_t target, int slot, float blend) {
 // sequence's keys run): a variant that came in mid-ease-in counts as playing when its source would have, so the action's
 // keys come when they would have without the switch. The source, fading out, keeps time with it.
 uint32_t fme_knvse_variant_state(uint32_t seq, uint32_t state) {
+    state = fme_knvse_mt_root_state(seq, state);   // a start or stop clip's section clock runs while it eases in
     if (!nvariants || !seq) return state;
     uint32_t r = state;
     pthread_mutex_lock(&variant_lock);
@@ -4090,4 +4128,174 @@ int fme_knvse_aim_start(uint32_t ad, uint32_t dest, int seqtype) {
     static int n;
     if (n++ < 20) fix_trace("SpineBlendBug", "%s -> %s over %.2fs", SEQ_NAME(src), SEQ_NAME(dest), blend);
     return 1;
+}
+
+// ---- bMovementTransitions (with blend smoothing): the player's walk and run start and stop clips (_start / _stop
+// files of a set, beside the gait group's own file). In the third person view only: there the camera follows the
+// skeleton that plays them.
+// Start: when a gait group starts from standing (the movement section empty, turning, or a stop at least half done,
+// and no gait still holding half the weight), a start clip plays in its place under the gait's group, and the gait
+// is queued for the section (queuedGroupIDs +0x9c, their states +0xac), which Animation::Update starts at the clip's
+// end. Stop: when Actor::PickAnimations blends out the walk or run (AnimData::BlendOut, 0x4994f0, from 0x897735), a
+// stop clip cross-fades in under the gait's group instead and plays to its end; walking again replaces it (its state
+// reads as inactive to PickAnimations' is-it-playing test, 0x897265). While a clip eases in, its section clock runs
+// (0x491b1b) and the actor moves by root motion, not the group's average speed (0x492e13).
+typedef struct {
+    uint32_t ad, seq;
+    int kind;
+} MTrans;
+static MTrans mtrans[16];
+static int nmtrans;
+static pthread_mutex_t mt_lock = PTHREAD_MUTEX_INITIALIZER;
+static __thread struct {
+    uint32_t ad, seq;
+    unsigned group;
+} mt_pending;   // a start clip handed to TransitionToSequence, for its return
+static int mt_on(void) {
+    return FIX_ON("bMovementTransitions") && blend_on();
+}
+static int mt_kind(uint32_t seq) {
+    if (!seq || !nmtrans) return 0;
+    int k = 0;
+    pthread_mutex_lock(&mt_lock);
+    for (int i = 0; i < nmtrans; i++) {
+        MTrans *m = &mtrans[i];
+        if (SEQ_STATE(m->seq) == 0 && AD_SEQ(m->ad, 1) != m->seq) {   // done
+            mtrans[i--] = mtrans[--nmtrans];
+            continue;
+        }
+        if (m->seq == seq) k = m->kind;
+    }
+    pthread_mutex_unlock(&mt_lock);
+    return k;
+}
+static void mt_mark(uint32_t ad, uint32_t seq, int kind) {
+    pthread_mutex_lock(&mt_lock);
+    int i;
+    for (i = 0; i < nmtrans && mtrans[i].seq != seq; i++)
+        ;
+    if (i == nmtrans && nmtrans < 16) nmtrans++;
+    if (i < 16) mtrans[i] = (MTrans){ad, seq, kind};
+    pthread_mutex_unlock(&mt_lock);
+}
+static int mt_player(uint32_t ad) {
+    uint32_t a = ad ? AD_ACTOR(ad) : 0;
+    return a && a == player() && ad == anim_data_3rd(a) && !player_in_1st() && !rds8(ad + 0x120);   // noBlend
+}
+static float seq_progress(uint32_t seq) {
+    float b = rdsf(seq + 0x2c), e = rdsf(seq + 0x30), t = rdsf(seq + 0x3c);
+    if (!(e > b) || !(t > -1e30f) || !(rdsf(seq + 0x48) > -1e30f)) return 0;
+    float p = (t - b) / (e - b);
+    return p < 0 ? 0 : p > 1 ? 1 : p;
+}
+static float seq_weight_now(uint32_t seq, float now) {
+    int st = (int)SEQ_STATE(seq);
+    float w = rdsf(seq + 0x1c), s = rdsf(seq + 0x4c), e = rdsf(seq + 0x50);
+    if (st == 0) return 0;
+    if (st != 2 && st != 3) return w;
+    float f = s > -1e30f && e > s ? (now - s) / (e - s) : 0;
+    f = f < 0 ? 0 : f > 1 ? 1 : f;
+    return w * (st == 2 ? f : 1 - f);
+}
+static int mt_standing(uint32_t ad) {
+    uint32_t cur = AD_SEQ(ad, 1);
+    if (cur) {
+        unsigned g = SEQ_GROUP(cur);
+        const char *gn = g != 0xffff ? group_names[g & 0xff] : NULL;
+        int turning = gn && !strncasecmp(gn, "Turn", 4);
+        if (!turning && !(mt_kind(cur) == K_STOP && seq_progress(cur) >= 0.5f)) return 0;
+    }
+    uint32_t mgr = AD_MGR(ad), arr = mgr ? rds32(mgr + 0x38) : 0;
+    uint16_t n = mgr ? rds16(mgr + 0x3e) : 0;
+    float now = rdsf(ad + 0xd0);
+    for (uint32_t i = 0; arr && i < n; i++) {
+        uint32_t s = rds32(arr + 4 * i);
+        if (!s || SEQ_STATE(s) == 0 || !gait_group(s)) continue;
+        if (seq_weight_now(s, now) >= 0.5f) return 0;
+    }
+    return 1;
+}
+static uint32_t mt_clip(uint32_t ad, unsigned group, int kind) {
+    if (!nentries) return 0;
+    Choice ch;
+    pthread_mutex_lock(&reg_lock);
+    int found = choose_kind(ad, (int)group, NULL, &ch, kind);
+    pthread_mutex_unlock(&reg_lock);
+    return found ? actor_sequence(ad, ch.path) : 0;
+}
+static int is_gait_id(unsigned g) {
+    static int fwd = -2, fast_r;
+    if (fwd == -2) groups_init(), fwd = group_named("Forward"), fast_r = group_named("FastRight");
+    return g != 0xffff && fwd >= 0 && (int)(g & 0xff) >= fwd && (int)(g & 0xff) <= fast_r;
+}
+// TransitionToSequence(dest, group, section) about to start a gait: a start clip in its place
+uint32_t fme_knvse_mt_start(uint32_t ad, uint32_t dest, unsigned group, int seqtype) {
+    mt_pending.ad = 0;
+    if (!dest || !mt_player(ad) || !is_gait_id(group) || !mt_on()) return dest;
+    if ((seqtype >= 0 ? seqtype : group_seq_type(group & 0xff)) != 1) return dest;
+    if (AD_SEQ(ad, 1) == dest || (rds16(ad + 0x4c + 2) == group && mt_kind(AD_SEQ(ad, 1)) == K_START)) return dest;
+    if (!mt_standing(ad)) return dest;
+    uint32_t start = mt_clip(ad, group, K_START);
+    if (!start || SEQ_STATE(start) != 0) return dest;
+    mt_mark(ad, start, K_START);
+    mt_pending.ad = ad, mt_pending.seq = start, mt_pending.group = group;
+    static int n;
+    if (n++ < 20) fix_trace("MovementTransitions", "start %s before %s", SEQ_NAME(start), SEQ_NAME(dest));
+    return start;
+}
+// after it: the gait queued for the clip's end
+void fme_knvse_mt_start_after(uint32_t ad) {
+    if (!mt_pending.ad || mt_pending.ad != ad) return;
+    mt_pending.ad = 0;
+    if (AD_SEQ(ad, 1) != mt_pending.seq) return;
+    wrs16(ad + 0x4c + 2, (uint16_t)mt_pending.group);
+    wrs16(ad + 0x9c + 2, (uint16_t)mt_pending.group);
+    wrs32(ad + 0xac + 4, 0xffffffffu);
+}
+// AnimData::BlendOut(section, ...) from PickAnimations: 1 skips it (a stop clip plays, or still plays)
+int fme_knvse_mt_blend_out(uint32_t ad, uint32_t section) {
+    if (section != 1 || !mt_player(ad) || !mt_on()) return 0;
+    uint32_t cur = AD_SEQ(ad, 1);
+    if (!cur) return 0;
+    int k = mt_kind(cur);
+    if (k == K_STOP) return SEQ_STATE(cur) != 0 && seq_progress(cur) < 1.0f;
+    if (k || !gait_group(cur)) return 0;
+    unsigned g = rds16(ad + 0x4c + 2);
+    if (!is_gait_id(g)) g = SEQ_GROUP(cur);
+    if (!is_gait_id(g)) return 0;
+    uint32_t stop = mt_clip(ad, g, K_STOP);
+    if (!stop || stop == cur || SEQ_STATE(stop) != 0) return 0;
+    if (!fx) fx = fme_api();
+    float blend = group_blend_in(stop), speed = rdsf(ad + 0x10c);
+    if (speed > 0.01f && speed < 100) blend /= speed;   // the section's clock runs at the move speed
+    uint32_t mgr = AD_MGR(ad), q[6] = {stop, 0, 1, fbits(rdsf(stop + 0x1c)), fbits(blend), 0};
+    if (!(fx->call_this(FNV_MGR_ACTIVATE, mgr, 6, q) & 0xff)) return 0;
+    if (SEQ_STATE(cur) == 1 || SEQ_STATE(cur) == 2) {
+        uint32_t d[2] = {cur, fbits(blend)};
+        fx->call_this(FNV_MGR_DEACTIVATE, mgr, 2, d);
+    }
+    mt_mark(ad, stop, K_STOP);
+    wrs32(ad + 0xe0 + 4, stop);
+    wrs16(ad + 0x4c + 2, (uint16_t)g);
+    wrs32(ad + 0x5c + 4, 0);
+    wrs16(ad + 0x9c + 2, 0xff);
+    static int n;
+    if (n++ < 20) fix_trace("MovementTransitions", "stop %s after %s over %.2fs", SEQ_NAME(stop), SEQ_NAME(cur), blend);
+    return 1;
+}
+// GetState of the section's sequence in PickAnimations' is-it-playing test: a stop clip reads as inactive
+uint32_t fme_knvse_mt_picked_state(uint32_t seq, uint32_t state) {
+    return nmtrans && mt_kind(seq) == K_STOP ? 0 : state;
+}
+// GetState of the movement sequence in Animation::Update: easing in (2) or a transition's destination (5) reads as
+// animating while a start or stop clip plays or fades in its manager
+uint32_t fme_knvse_mt_root_state(uint32_t seq, uint32_t state) {
+    if ((state != 2 && state != 5) || !nmtrans || !seq || !(mt_kind(seq) || gait_group(seq))) return state;
+    uint32_t mgr = rds32(seq + 0x40);
+    int on = 0;
+    pthread_mutex_lock(&mt_lock);
+    for (int i = 0; i < nmtrans && !on; i++)
+        on = rds32(mtrans[i].seq + 0x40) == mgr && SEQ_STATE(mtrans[i].seq) != 0;
+    pthread_mutex_unlock(&mt_lock);
+    return on ? 1 : state;
 }

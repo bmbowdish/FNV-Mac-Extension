@@ -205,3 +205,7 @@ a2f800 { if (rd32(R_esp) == 0x4953e4u) { int fme_knvse_blend_from_pose(uint32_t,
 # kNVSE bFixSpineBlendBug: aim up / down layers aren't ended by BlendOut; aims cross-fade within their section
 4996e7 { int fme_knvse_spine_skip_clear(void); if (fme_knvse_spine_skip_clear()) goto L_499709; }
 4949a0 { int fme_knvse_aim_start(uint32_t, uint32_t, int); if (fme_knvse_aim_start(R_ecx, rd32(R_esp + 4), (int)rd32(R_esp + 12))) { R_eax = rd32(R_esp + 4); R_esp += 16; return; } }
+# kNVSE bMovementTransitions: the player's start and stop clips (start: in fme_knvse_transition / start_after)
+4994f0 { if (rd32(R_esp) == 0x89773au) { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_mt_blend_out(uint32_t, uint32_t); int r_ = fme_knvse_mt_blend_out(R_ecx, rd32(R_esp + 4)); c->esp = e_; if (r_) { R_esp += 12; return; } } }
+89726a { uint32_t fme_knvse_mt_picked_state(uint32_t, uint32_t); R_eax = fme_knvse_mt_picked_state(R_ecx, R_eax); }
+492e18 { uint32_t fme_knvse_mt_root_state(uint32_t, uint32_t); R_eax = fme_knvse_mt_root_state(R_ecx, R_eax); }
