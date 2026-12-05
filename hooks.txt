@@ -193,3 +193,12 @@ a4114c { void fme_knvse_blend_smooth(uint32_t, float); fme_knvse_blend_smooth(R_
 496208 { void fme_knvse_cut(uint32_t, uint32_t, float); fme_knvse_cut(rd32(R_ebp + 0xfffffff8u), rd32(R_esp), rdsf(R_esp + 4)); }
 4961de { void fme_knvse_cut(uint32_t, uint32_t, float); fme_knvse_cut(rd32(R_ebp + 0xfffffff8u), rd32(R_esp), rdsf(R_esp + 4)); }
 a2f800 { if (rd32(R_esp) == 0x4953e4u) { int fme_knvse_blend_from_pose(uint32_t, uint32_t, uint32_t, int *); int ok_ = 0; if (fme_knvse_blend_from_pose(R_ecx, rd32(R_ebp + 0xffffffa4u), R_esp + 4, &ok_)) { R_eax = (uint32_t)ok_; R_esp += 24; return; } } }
+# kNVSE bFixNPCLoopingReloads: NPCs reload one round at a time like the player
+8a8602 { uint32_t e_ = c->esp; c->esp = R_esp; uint32_t fme_knvse_npc_reload_group(uint32_t, uint32_t, uint32_t, uint32_t); R_eax = fme_knvse_npc_reload_group(rd32(R_ebp + 0xffffffa8u), rd32(R_ebp + 0x8u), rd8(R_ebp + 0x10u), R_eax); c->esp = e_; }
+8a8650 { void fme_knvse_npc_reload_action(uint32_t, uint32_t, uint32_t); fme_knvse_npc_reload_action(rd32(R_ebp + 0xffffffa8u), rd32(R_ebp + 0xffffffd0u), R_esp); }
+8a879d { void fme_knvse_npc_reload_action(uint32_t, uint32_t, uint32_t); fme_knvse_npc_reload_action(rd32(R_ebp + 0xffffffa8u), rd32(R_ebp + 0xffffffc4u), R_esp); }
+8a86f4 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_npc_clip_fill(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t); fme_knvse_npc_clip_fill(rd32(R_ebp + 0xffffffa8u), rd32(R_ebp + 0x8u), rd32(R_ebp + 0xcu), rd8(R_ebp + 0x10u), rd32(R_ebp + 0xffffffe8u), R_esp); c->esp = e_; }
+8bab12 { uint32_t fme_knvse_npc_round_ammo(uint32_t, uint32_t, uint32_t, uint32_t); R_eax = fme_knvse_npc_round_ammo(rd32(R_ebp + 0xffffff60u), rd32(R_ebp + 0xffffffc8u), rd32(R_ebp + 0xffffffccu), R_eax); }
+8bab52 { int fme_knvse_npc_load_round(uint32_t, uint32_t, uint32_t, uint32_t); if (fme_knvse_npc_load_round(rd32(R_ebp + 0xffffff60u), rd32(R_ebp + 0xffffffc8u), rd32(R_ebp + 0xffffffccu), rd32(R_esp + 4))) { R_esp += 24; goto L_8bab57; } }
+8bab57 { void fme_knvse_npc_load_round_after(void); fme_knvse_npc_load_round_after(); }
+8babfb { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_knvse_npc_loop_end(uint32_t, uint32_t); int r_ = fme_knvse_npc_loop_end(rd32(R_ebp + 0xffffff60u), rd32(R_ebp + 0xffffffbcu)); c->esp = e_; c->ebp = b_; if (r_) { R_esp += 16; goto L_8bacd2; } }

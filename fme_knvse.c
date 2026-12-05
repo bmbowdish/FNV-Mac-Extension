@@ -15,7 +15,7 @@
 // bFixBlendAnimMultipliers, bFixLoopingReloads, bFixReloadStartAllowReloadTweak, bFixAimUpDownVariants,
 // bFixWrongAnimName, bFixShortGaitBlend, bFixModReloadAnims, bFixBlendSamePriority,
 // bFixEndKeyTimeShorterThanStopTime, bFixRootMotionAfterMovement, bFixAccumRootBlend, bFixWeaponStance and
-// bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, and its blend smoothing (bBlendSmoothing,
+// bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, bFixNPCLoopingReloads, and its blend smoothing (bBlendSmoothing,
 // fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose. The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
@@ -3776,5 +3776,129 @@ int fme_knvse_blend_from_pose(uint32_t mgr, uint32_t ad, uint32_t args, int *ok)
     static int cnt;
     if (cnt++ < 20) fix_trace("BlendFromPose", "%s eases in over %.2fs; %d cut animations ease out", SEQ_NAME(seq), dur, n);
     *ok = 1;
+    return 1;
+}
+
+// ---- bFixNPCLoopingReloads: NPCs with a weapon that reloads one round at a time (shotguns, the lever-action guns) get
+// their whole clip at once and play a single round of the reload, or the reload's start without the rounds after it.
+// Here an NPC's reload goes like the player's: Actor::Reload starts the loop (the start group, recorded as a looping
+// reload) and leaves the clip as it was, remembering how full it is to get; each round of the loop
+// (Actor::HandlePostAnimationActions) then loads one round into the clip, up to that; and the last round plays to its
+// end instead of being started over. Only for NPCs that have the start animation for their weapon.
+#define FNV_RELOAD_GROUP 0x0051e2a0u   // TESObjectWEAP::GetReloadAnimGroup(clip mod) (thiscall)
+#define FNV_IS_RELOAD_LOOP 0x004938c0u // TESObjectWEAP's reload loops (thiscall)
+#define ACTION_RELOAD_LOOP 0x11u
+typedef struct {
+    uint32_t actor;
+    int target;
+} LoopTarget;
+static LoopTarget loop_targets[64];
+static pthread_mutex_t loop_lock = PTHREAD_MUTEX_INITIALIZER;
+static int *loop_target(uint32_t actor, int make) {   // called with loop_lock held
+    LoopTarget *free_ = NULL;
+    for (int i = 0; i < 64; i++) {
+        if (loop_targets[i].actor == actor) return &loop_targets[i].target;
+        if (!free_ && (!loop_targets[i].actor || !loop_targets[i].target)) free_ = &loop_targets[i];
+    }
+    if (!make) return NULL;
+    if (!free_) free_ = &loop_targets[actor % 64];
+    free_->actor = actor, free_->target = 0;
+    return &free_->target;
+}
+static int reload_groups(int *w_start, int *z_start, int *w, int *z) {
+    static int ws = -2, zs, w_, z_;
+    if (ws == -2) groups_init(), ws = group_named("ReloadWStart"), zs = group_named("ReloadZStart"), w_ = group_named("ReloadW"), z_ = group_named("ReloadZ");
+    *w_start = ws, *z_start = zs, *w = w_, *z = z_;
+    return ws >= 0 && zs >= 0 && w_ >= 0 && z_ >= 0;
+}
+static int npc_plays_loop(uint32_t actor, uint32_t weapon, int clip_mod) {
+    if (!FIX_ON("bFixNPCLoopingReloads") || !is_actor(actor) || actor == player() || weapon < 0x10000 ||
+        FORM_TYPE(weapon) != 0x28 || !reload_loops(weapon, clip_mod))
+        return 0;
+    if (!fx) fx = fme_api();
+    if (!FIX_ON("bFixModReloadAnims") && !(fx->call_this(FNV_IS_RELOAD_LOOP, weapon, 0, NULL) & 0xff)) return 0;
+    int ws, zs, w, z;
+    if (!reload_groups(&ws, &zs, &w, &z)) return 0;
+    uint32_t a[1] = {(uint32_t)clip_mod != 0};
+    int start = (int)fx->call_this(FNV_RELOAD_GROUP, weapon, 1, a) - (w - ws);
+    if (start < ws || start > zs) return 0;
+    uint32_t q[4] = {(uint32_t)start, 0, 0, 0};
+    return (int)(fx->call_this(FNV_ANIM_ACTOR_GROUP, actor, 4, q) & 0xff) == start;
+}
+// Actor::Reload, reloading now (after GetReloadAnimGroup, 0x8a8602): the loop's start group for an NPC
+uint32_t fme_knvse_npc_reload_group(uint32_t actor, uint32_t weapon, uint32_t clip_mod, uint32_t group) {
+    int ws, zs, w, z;
+    if (!npc_plays_loop(actor, weapon, (int)(clip_mod & 0xff)) || !reload_groups(&ws, &zs, &w, &z)) return group;
+    return group - (uint32_t)(w - ws);
+}
+// Actor::Reload's SetAnimActionAndSequence (0x8a8650, 0x8a879d): an NPC's loop start is recorded as a looping reload
+void fme_knvse_npc_reload_action(uint32_t actor, uint32_t group, uint32_t args) {
+    int ws, zs, w, z;
+    if (!FIX_ON("bFixNPCLoopingReloads") || !is_actor(actor) || actor == player() || !reload_groups(&ws, &zs, &w, &z)) return;
+    int g = (int)(group & 0xff);
+    if (g >= ws && g <= zs && rds32(args) == 9) {
+        wrs32(args, ACTION_RELOAD_LOOP);
+        static int n;
+        if (n++ < 20) fix_trace("NPCLoopingReloads", "%08X starts a looping reload (%s)", FORM_ID(actor), group_names[g]);
+    }
+}
+// Actor::Reload's clip fill (0x8a86f4, the round count at [args]): an NPC's looping reload keeps the clip and aims for it
+void fme_knvse_npc_clip_fill(uint32_t actor, uint32_t weapon, uint32_t type, uint32_t clip_mod, uint32_t clip, uint32_t args) {
+    if (!type || !clip || !npc_plays_loop(actor, weapon, (int)(clip_mod & 0xff))) return;
+    int rounds = (int)rds32(args), now = (int)rds32(clip + 4);
+    pthread_mutex_lock(&loop_lock);
+    int *t = loop_target(actor, 1);
+    *t = rounds;
+    pthread_mutex_unlock(&loop_lock);
+    if (now < rounds) wrs32(args, (uint32_t)now);
+    static int n;
+    if (n++ < 20) fix_trace("NPCLoopingReloads", "%08X reload: clip %d, aiming for %d", FORM_ID(actor), now, rounds);
+}
+// HandlePostAnimationActions after a round (0x8bab12, the ammo carried in eax): an NPC may load up to the reload's aim
+static __thread int round_carried;
+uint32_t fme_knvse_npc_round_ammo(uint32_t actor, uint32_t clip, uint32_t clip_rounds, uint32_t carried) {
+    round_carried = (int)carried;
+    if (!is_actor(actor) || actor == player() || !FIX_ON("bFixNPCLoopingReloads")) return carried;
+    pthread_mutex_lock(&loop_lock);
+    int *t = loop_target(actor, 0), aim = t ? *t : 0;
+    if (t && aim) {
+        int next = (clip ? (int)rds32(clip + 4) : 0) + 1;
+        if (next >= aim || next >= (int)clip_rounds) *t = 0;   // this is the last round
+    }
+    pthread_mutex_unlock(&loop_lock);
+    if (aim) {
+        static int n;
+        if (n++ < 30) fix_trace("NPCLoopingReloads", "%08X round: clip %d of %d, aiming for %d, carries %d", FORM_ID(actor),
+                                clip ? (int)rds32(clip + 4) : -1, (int)clip_rounds, aim, (int)carried);
+    }
+    return aim ? (uint32_t)aim : carried;
+}
+// its load of the round (0x8bab52, QueueEquipObject: it doesn't change an NPC's clip): the clip gets it. 1: skip the call
+// (more than the NPC carries: a weapon that uses no ammo)
+static __thread uint32_t pending_clip;
+static __thread int pending_rounds;
+int fme_knvse_npc_load_round(uint32_t actor, uint32_t clip, uint32_t clip_rounds, uint32_t rounds) {
+    pending_clip = 0;
+    if (!is_actor(actor) || actor == player() || !FIX_ON("bFixNPCLoopingReloads")) return 0;
+    if (clip && (int)rounds <= (int)clip_rounds) pending_clip = clip, pending_rounds = (int)rounds, wrs32(clip + 4, rounds);
+    return (int)rounds > round_carried;
+}
+void fme_knvse_npc_load_round_after(void) {   // 0x8bab57
+    if (pending_clip) wrs32(pending_clip + 4, (uint32_t)pending_rounds);
+    pending_clip = 0;
+}
+// after the last round (0x8babfb, its PlayGroup of the idle): an NPC's last round plays to its end as a plain reload
+// instead of the game starting it over. 1: the rest of that is skipped.
+int fme_knvse_npc_loop_end(uint32_t actor, uint32_t ad) {
+    int ws, zs, w, z;
+    if (!is_actor(actor) || actor == player() || !ad || !FIX_ON("bFixNPCLoopingReloads") || !reload_groups(&ws, &zs, &w, &z)) return 0;
+    uint32_t round = AD_SEQ(ad, 4);
+    unsigned g = round ? SEQ_GROUP(round) : 0xffff;
+    if (g == 0xffff || (int)(g & 0xff) < w || (int)(g & 0xff) > z) return 0;
+    if (!fx) fx = fme_api();
+    uint32_t a[2] = {9, round};
+    fx->call_this(FNV_SET_ACTION_SEQ, actor, 2, a);
+    static int n;
+    if (n++ < 20) fix_trace("NPCLoopingReloads", "%08X: last round %s plays to its end", FORM_ID(actor), SEQ_NAME(round));
     return 1;
 }
