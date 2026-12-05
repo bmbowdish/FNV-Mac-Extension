@@ -166,7 +166,9 @@ static void events_dispatch(void);
 static void grads_frame(void);
 static unsigned ev_seen[5];
 static int nevh[3];   // defined with the events, further down
+static void msgbox_frame(void);
 void fme_events_frame(void) {
+    msgbox_frame();
     {
         void fme_invrefs_frame(void);
         fme_invrefs_frame();
@@ -2961,6 +2963,170 @@ int fme_jip_removeitemtarget(const FMECall *c, double *r);
 int fme_jip_movetocontainer(const FMECall *c, double *r);
 int fme_jip_castimmediate(const FMECall *c, double *r);
 
+// ---- commands Functional Post Game Ending uses (behaviour read from JIP LN NVSE's and JohnnyGuitar NVSE's sources) ----
+// GetNVSEVersionFull (JIP): xNVSE's version as major + minor / 10 + build / 100 (the build's low 4 bits): 6.49 for the
+// 6.4.9 FME reports elsewhere (GetPluginVersion "nvse"). FME_NVSE_VERSION=0 (NVSE missing) gives 0.
+static int c_nvseversionfull(const FMECall *c, double *r) {
+    (void)c;
+    const char *e = getenv("FME_NVSE_VERSION");
+    int v = e ? atoi(e) : 6;
+    *r = v == 6 ? 6.49 : v;
+    return 1;
+}
+// the game's time globals (GameTimeGlobals at 0x11de7b8: TESGlobal* year, month (0-based), day, hour, days passed);
+// a TESGlobal's value is the float at +0x24
+#define FNV_TIME_GLOBALS 0x011de7b8u
+static uint32_t time_global(int i) {
+    return rds32(FNV_TIME_GLOBALS + 4u * (uint32_t)i);
+}
+static float time_value(int i) {
+    uint32_t g = time_global(i);
+    return g ? rdsf(g + 0x24) : 0;
+}
+// GetGameDaysPassed [year month day] (JIP): days from that date (month 1-based; default 13 Oct 2281) to the game's
+// date, plus the hour as a fraction of a day. No leap years. JIP's own quirks kept: a month above 12 gives 0, and a
+// start later in the same year (or in a later year) counts only the difference of the days.
+static int c_gamedayspassed(const FMECall *c, double *r) {
+    ARGS(3);
+    static const int dpm[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int y = HAS(0) ? (int)a[0].u : 2281, m = HAS(1) ? (int)a[1].u : 10, d = HAS(2) ? (int)a[2].u : 13;
+    if (m < 1 || m > 12) return 1;
+    m--;
+    int cy = (int)time_value(0), cm = (int)time_value(1), cd = (int)time_value(2), days;
+    if (cm < 0 || cm > 11) return 1;
+    int dy = cy - y;
+    if (dy > 0) {
+        days = dpm[m] - d;
+        for (int i = m + 1; i < 12; i++)
+            days += dpm[i];
+        days += 365 * (dy - 1);
+        for (int i = 0; i < cm; i++)
+            days += dpm[i];
+        days += cd - 1;
+    } else if (dy == 0 && m < cm) {
+        days = dpm[m] - d;
+        for (int i = m + 1; i < cm; i++)
+            days += dpm[i];
+        days += cd - 1;
+    } else
+        days = cd - d;
+    *r = (float)days + time_value(3) / 24.0f;
+    return 1;
+}
+// SetGameHour hour (JIP): the GameHour global; an hour earlier than the current one means that hour tomorrow (24 +
+// hour). Hours past 24 are left for the game's own clock to turn into days (TimeGlobals' update, 0x867a40).
+static int c_setgamehour(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t g = time_global(3);
+    float h = a[0].f;
+    if (!g || h < 0) return 1;
+    if (h < rdsf(g + 0x24)) h += 24;
+    wrsf(g + 0x24, h);
+    return 1;
+}
+// the loaded files: TESDataHandler's file list (+0x21c, count at +0x218); TESFile: its name at +0x20, its load index
+// at +0x40c. A form's files: TESForm's list at +0x10 (item, next), the defining file first, the winning one last.
+static uint32_t loaded_file(int i) {
+    uint32_t d = rds32(0x011c3f2cu);
+    return d && i >= 0 && i < 255 && i < (int)rds32(d + 0x218) ? rds32(d + 0x21c + 4u * (uint32_t)i) : 0;
+}
+static int form_last_file(uint32_t f) {   // the load index of the last file that has the form, 255 when none
+    int idx = 255;
+    for (uint32_t n = f ? f + 0x10 : 0; n; n = rds32(n + 4)) {
+        uint32_t file = rds32(n);
+        if (file) idx = rds8(file + 0x40c);
+    }
+    return idx;
+}
+// GetModName index [keep extension] (JIP): the loaded file's name, without its extension unless asked; "" when there
+// is none
+static int c_getmodname(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = loaded_file((int)a[0].u);
+    char name[300] = "";
+    if (f) {
+        snprintf(name, sizeof name, "%s", (const char *)gp(f + 0x20));
+        char *dot = strchr(name, '.');
+        if (dot && !(HAS(1) && a[1].u)) *dot = 0;
+    }
+    *r = fme_str_new(name, mod_of(c));
+    return 1;
+}
+// IsFormOverridden form (JIP): the last file that has the form is loaded after the calling script's own file
+static int c_isformoverridden(const FMECall *c, double *r) {
+    ARGS(1);
+    int last = form_last_file(a[0].u);
+    *r = last != 255 && last > mod_of(c);
+    return 1;
+}
+// GetFormOverrideIndex form (JohnnyGuitar): the load index of the last file that has the form (the defining file's
+// when nothing overrides it), 255 for a form no file has
+static int c_formoverrideindex(const FMECall *c, double *r) {
+    ARGS(1);
+    *r = form_last_file(a[0].u);
+    return 1;
+}
+// SetFullNameAlt name [base] (JIP; SetActorFullNameAlt): the name of an NPC, creature, talking activator or cell (the
+// calling reference's base when none is given), marked changed (TESForm::MarkAsModified, virtual 0x48: 0x20 for an
+// actor base's name, 4 for the others) so the save keeps it.
+#define FNV_SET_FULLNAME_ALT 0x00489100u   // TESFullName::SetFullName(const char *) (thiscall)
+static int c_setfullnamealt(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = a[1].u;
+    if (!f && c->this_obj) f = rds32(c->this_obj + 0x20);
+    int t = f ? rds8(f + 4) : 0;
+    if (t != 42 && t != 43 && t != 22 && t != 57) return 1;   // NPC_, CREA, TACT, CELL
+    uint32_t fn = fme_component(f, "TESFullName");
+    if (!fn) return 1;
+    uint32_t g = gstrdup(a[0].s), flag = t == 42 || t == 43 ? 0x20 : 4;
+    fx->call_this(FNV_SET_FULLNAME_ALT, fn, 1, &g);
+    gfree(g);
+    fx->call_this(rds32(rds32(f) + 0x48), f, 1, &flag);
+    return 1;
+}
+// MessageBoxExAlt callback format args... (JIP): MessageBoxEx's box ("message|button|button..."), whose pressed
+// button (0-based) is passed to the callback script or lambda instead of being read with GetButtonPressed. A leading
+// "^title^" is the box's title: shown here as the message's first line. The callbacks wait, last in first out (as in
+// JIP, at most 15), for the interface's pressed-button byte (InterfaceManager +0xe4, 0xff when none), checked each frame.
+void fme_message_box(const char *text);
+static uint32_t msgbox_cb[15];
+static int nmsgbox_cb;
+static int c_messageboxexalt(const FMECall *c, double *r) {
+    ARGS(22);
+    int given = 2;
+    while (given < 22 && HAS(given))
+        given++;
+    char text[2048], box[2100];
+    fme_format(text, sizeof text, a[1].s, a + 2, given - 2);
+    const char *msg = text;
+    char *end;
+    if (text[0] == '^' && (end = strchr(text + 1, '^'))) {
+        *end = 0;
+        snprintf(box, sizeof box, "%s\n%s", text + 1, end + 1);
+        msg = box;
+    }
+    if (nmsgbox_cb >= 15) return 1;
+    uint32_t s = a[0].u && rds8(a[0].u + 4) == 17 ? a[0].u : 0;   // a Script (form type 17), else no callback
+    uint32_t im = rds32(FNV_INTERFACE);
+    if (im) wrs8(im + 0xe4, 0xff);
+    msgbox_cb[nmsgbox_cb++] = s;
+    fme_message_box(msg);
+    return 1;
+}
+static void msgbox_frame(void) {
+    uint32_t im = nmsgbox_cb ? rds32(FNV_INTERFACE) : 0;
+    if (!im) return;
+    uint8_t b = rds8(im + 0xe4);
+    if (b == 0xff) return;
+    wrs8(im + 0xe4, 0xff);
+    uint32_t s = msgbox_cb[--nmsgbox_cb];
+    fx->log("MessageBoxExAlt: button %d, callback %08X", b, s ? FORM_ID(s) : 0);
+    if (s) {
+        double arg = b;
+        fme_call_script(FORM_ID(s), &arg, 1, 0);
+    }
+}
+
 // name, what it returns (0 number, 1 form, 2 string, 3 array), parameter types (hex: the game's type IDs, +0x80
 // optional), code
 static const struct {
@@ -3079,6 +3245,17 @@ static const struct {
     {"GetCurrentQuestObjectiveTeleportLinks", 3, "", c_objectivelinks},
     {"GetAllItemRefs", 3, "81818181a5", c_getallitemrefs},
     {"ToggleHardcoreTracking", 0, "01", c_togglehctracking},
+    {"GetNVSEVersionFull", 0, "", c_nvseversionfull},
+    {"GetGameDaysPassed", 0, "818181", c_gamedayspassed},
+    {"SetGameHour", 0, "02", c_setgamehour},
+    {"GetModName", 2, "0181", c_getmodname},
+    {"IsFormOverridden", 0, "3d", c_isformoverridden},
+    {"GetFormOverrideIndex", 0, "3d", c_formoverrideindex},
+    {"SetFullNameAlt", 0, "00bd", c_setfullnamealt},
+    {"MessageBoxExAlt", 0,
+     "3d00"
+     "8282828282828282828282828282828282828282",
+     c_messageboxexalt},
     {"EnableTrigger", 0, "01", c_none1},
     {"DisableTrigger", 0, "01", c_none1},
     {"GetPerkModifier", 0, "0102bdbd", c_perkmodifier},
