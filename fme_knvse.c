@@ -2596,6 +2596,11 @@ static int c_canfireweapon(const FMECall *c, double *r) {
     *r = 1;
     return 1;
 }
+static int c_does_nothing(const FMECall *c, double *r) {   // as the original: done, not missing
+    (void)c;
+    *r = 0;
+    return 1;
+}
 static int c_zero(const FMECall *c, double *r) {
     (void)c;
     *r = 0;
@@ -2676,6 +2681,9 @@ int fme_knvse_set_text_keys(uint32_t ref, const char *path, int n, const float *
     pthread_mutex_unlock(&key_lock);
     return 1;
 }
+static int c_getaniminterppriority(const FMECall *c, double *r);
+static int c_setaniminterppriority(const FMECall *c, double *r);
+static int c_copyanimpriorities(const FMECall *c, double *r);
 int fme_knvse_setanimtextkeys(const FMECall *c, double *r);   // fme_expr.c
 // ---- the table: kNVSE's commands as it registers them (opcode base 0x3920), with their parameter types ----
 // return: 0 number, 1 form, 2 string, 3 array. Parameters: hex bytes of the game's types, 0x80 for optional ones
@@ -2717,11 +2725,11 @@ static const struct {
     {"RegisterCustomAnimGroup", "", 0, 0, "003dbd", c_registercustomanimgroup},
     {"QueueNextAnim", "", 0, 1, "0081", c_queuenextanim},
     {"IsAnimQueued", "", 0, 1, "00", c_isanimqueued},
-    {"GetAnimInterpPriority", "", 0, 0, "0000", c_minus_one},
-    {"SetAnimInterpPriority", "", 0, 0, "000001", c_zero},
+    {"GetAnimInterpPriority", "", 0, 0, "0000", c_getaniminterppriority},
+    {"SetAnimInterpPriority", "", 0, 0, "000001", c_setaniminterppriority},
     {"AddAnimTextKey", "", 0, 0, "000200", c_addanimtextkey},
     {"RemoveAnimTextKey", "", 0, 0, "0001", c_removeanimtextkey},
-    {"CopyAnimPriorities", "", 0, 1, "0000", c_zero},
+    {"CopyAnimPriorities", "", 0, 1, "0000", c_copyanimpriorities},
     {"IsAnimPlayingAlt", "", 0, 1, "0a", c_isanimplayingalt},
     {"SetAnimDestFrame", "", 0, 1, "000281", c_setanimdestframe},
     {"GetAnimPathBySequenceType", "GetAnimPathByType", 2, 1, "0181", c_getanimpathbysequencetype},
@@ -2737,7 +2745,7 @@ static const struct {
     {"SetAnimCycleType", "", 0, 1, "000181", c_setanimcycletype},
     {"SetAnimAdditiveInterpsWeightMult", "", 0, 1, "0000020181", c_zero},
     {"GetAnimMovementSpeedMult", "", 0, 1, "", c_getanimmovementspeedmult},
-    {"CloneAnimation", "", 0, 1, "", c_zero},
+    {"CloneAnimation", "", 0, 1, "", c_does_nothing},   // kNVSE's does nothing either
     {"PlayAnimSequenceEx", "", 0, 1, "00808182", c_playanimsequenceex},
     {"SetAnimSequenceFrequencyAlt", "", 0, 1, "000280", c_setanimsequencefrequencyalt},
     {"LoadAnimation", "LoadAnim", 0, 1, "0001", c_loadanimation},
@@ -3105,6 +3113,70 @@ static uint32_t seq_block_named(uint32_t seq, uint32_t name) {   // NiFixedStrin
     for (uint32_t i = 0; i < n; i++)
         if (SEQ_TAG_NAME(seq, i) == name) return SEQ_BLOCK(seq, i);
     return 0;
+}
+
+// ---- a sequence's bone priorities (its controlled blocks' priority, +0xd) ----
+static uint32_t block_by_text(uint32_t seq, const char *name) {
+    uint32_t n = SEQ_NBLOCKS(seq);
+    if (n > 1024 || rds32(seq + 0x14) < 0x10000 || rds32(seq + 0x18) < 0x10000) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t t = SEQ_TAG_NAME(seq, i);
+        if (t >= 0x10000 && !strcasecmp((const char *)gp(t), name)) return SEQ_BLOCK(seq, i);
+    }
+    return 0;
+}
+static uint32_t ref_or_kf_seq(uint32_t ref, const char *p) {   // the ref's sequence, else the KF's own
+    uint32_t s = ref && is_actor(ref) ? find_seq(ref, p, -1, NULL) : 0;
+    if (!s && !ref) {
+        uint32_t kf = load_kf(p);
+        s = kf ? kf_seq(kf) : 0;
+    }
+    return s;
+}
+// GetAnimInterpPriority path bone: -1 without one
+static int c_getaniminterppriority(const FMECall *c, double *r) {
+    ARGS(2);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    *r = -1;
+    uint32_t s = ref_or_kf_seq(c->this_obj, p), b = s ? block_by_text(s, a[1].s) : 0;
+    if (b) *r = rds8(b + 0xd);
+    return 1;
+}
+// SetAnimInterpPriority path bone priority
+static int c_setaniminterppriority(const FMECall *c, double *r) {
+    ARGS(3);
+    char p[600];
+    arg_path(&a[0], p, sizeof p);
+    if (a[2].u > 255) return 1;
+    uint32_t s = ref_or_kf_seq(c->this_obj, p), b = s ? block_by_text(s, a[1].s) : 0;
+    if (!b) return 1;
+    wrs8(b + 0xd, (uint8_t)a[2].u);
+    *r = 1;
+    return 1;
+}
+// CopyAnimPriorities from to: each bone of the first that the second also animates gets the first's priority; how
+// many did
+static int c_copyanimpriorities(const FMECall *c, double *r) {
+    ARGS(2);
+    char p1[600], p2[600];
+    arg_path(&a[0], p1, sizeof p1);
+    arg_path(&a[1], p2, sizeof p2);
+    if (!is_actor(c->this_obj)) return 1;
+    uint32_t src = find_seq(c->this_obj, p1, -1, NULL), dst = find_seq(c->this_obj, p2, -1, NULL);
+    if (!src || !dst) return 1;
+    uint32_t n = SEQ_NBLOCKS(src);
+    if (n > 1024 || rds32(src + 0x14) < 0x10000 || rds32(src + 0x18) < 0x10000) return 1;
+    int k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t t = SEQ_TAG_NAME(src, i);
+        uint32_t b = t >= 0x10000 ? block_by_text(dst, (const char *)gp(t)) : 0;
+        if (!b) continue;
+        wrs8(b + 0xd, rds8(SEQ_BLOCK(src, i) + 0xd));
+        k++;
+    }
+    *r = k;
+    return 1;
 }
 
 // bFixBlendSamePriority: when a weapon animation hands over to another of the same bone priority while an idle plays,
