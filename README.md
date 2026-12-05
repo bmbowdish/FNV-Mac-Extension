@@ -30,7 +30,7 @@ extender load as they are. Mods are never modified.
   run `_start` / `_stop` clips, in the third person view; not NPCs' path arrivals) and `bAimTransitions` (the player's
   `aimis_start` / `aimis_stop` clips), `bFixWeaponParentSwitch` and `bEaseWeaponHolster`; and the `respectEndKey` /
   `respectTextKeys` text keys of first person KFs with `bFixWrongAKeyInRespectEndKeyAnim`, `bFixMissingPrnKey` and
-  `bFixWrongPrnKey`. Not done yet: its other engine fixes, additive animations,
+  `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE). Not done yet: its other engine fixes, additive animations,
   interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
   `ForceFireWeapon`...), KF files inside BSA archives, and its exports for other
   plugins.

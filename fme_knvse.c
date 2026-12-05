@@ -20,7 +20,7 @@
 // bFixOverlappingBlends, bMovementTransitions (the player's _start / _stop clips, in the third person view) and
 // bAimTransitions (the player's aim-in-the-sights _start / _stop clips), bFixWeaponParentSwitch and
 // bEaseWeaponHolster; and the respectEndKey / respectTextKeys text keys with bFixWrongAKeyInRespectEndKeyAnim,
-// bFixMissingPrnKey and bFixWrongPrnKey. The others
+// bFixMissingPrnKey and bFixWrongPrnKey; and bJamAfterShot (off by default). The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -3384,11 +3384,13 @@ static void fix_attack_is(uint32_t pl, uint32_t ad3) {
 // once a frame, outside menus
 static void aim_transitions_frame(uint32_t pl);
 static void respect_end_key_frame(uint32_t pl);
+static void jam_frame(void);
 static void fixes_frame(void) {
     uint32_t pl = player(), im = rds32(0x011d8a80u);
     if (!pl || (im && rds8(im + 0xc) == 2)) return;
     aim_transitions_frame(pl);
     respect_end_key_frame(pl);
+    jam_frame();
     int stance = FIX_ON("bFixWeaponStance"), is = FIX_ON("bFixAttackISTransition");
     if (!stance && !is) return;
     uint32_t ad3 = anim_data_3rd(pl);
@@ -5038,4 +5040,179 @@ void fme_knvse_rek_start(uint32_t ad, uint32_t dest, unsigned group) {
         wrs8(ad + 0x120, 1);
     else
         rek_apply(dest, a1);
+}
+
+// ---- bJamAfterShot (off by default): a weapon whose condition rolls a jam fires that shot, its attack plays to the
+// end (an attack loop to the end of its cycle) and then the jam plays, in place of the game jamming before the shot.
+// The roll (RandomBool in Actor::StartAttack 0x89388c and Actor::FiresWeapon 0x893fee) is noted and reported as no
+// jam; the next shot of that weapon (TESObjectWEAP::Fire from 0x8bade9) within JAM_LIFE turns it into a jam waiting
+// for the weapon sequence that shot to end. Attacking again meanwhile (the player's press, an NPC's next roll) jams at
+// once. No jam when the shot empties the magazine: the reload follows instead.
+#define JAM_LIFE 3.0f
+#define NJAM 16
+typedef struct {
+    uint32_t id;        // the actor's form ID
+    uint32_t weapon;    // the weapon that rolled the jam
+    float roll;         // when it rolled (the actor's Animation time)
+    uint32_t attack;    // waiting: the weapon sequence that shot
+    float last, shot;   // waiting: its last time, when the shot was fired
+} Jam;
+static Jam jams[NJAM];
+
+static int jam_on(void) { return FIX_ON("bJamAfterShot"); }
+static float jam_clock(uint32_t actor) {
+    uint32_t ad = anim_data_3rd(actor);
+    return ad ? rdsf(ad + 0xd0) : 0.0f;
+}
+static Jam *jam_find(uint32_t actor, int make) {
+    uint32_t id = FORM_ID(actor);
+    Jam *free_ = NULL;
+    for (int i = 0; i < NJAM; i++) {
+        if (jams[i].id == id) return &jams[i];
+        if (!jams[i].id && !free_) free_ = &jams[i];
+    }
+    if (!make) return NULL;
+    if (!free_) free_ = &jams[0];   // full: the oldest slot goes
+    memset(free_, 0, sizeof *free_);
+    free_->id = id;
+    return free_;
+}
+// the weapon section's sequence where the actor's keys act: the player's view, an NPC's own
+static uint32_t jam_key_seq(uint32_t actor) {
+    uint32_t ad = anim_data(actor, -1);
+    return ad ? rds32(ad + 0xe0 + 4 * 4) : 0;
+}
+static int jam_playing(uint32_t seq) {
+    uint32_t st = seq ? rds32(seq + 0x44) : 0;
+    return st == 1 || st == 2 || st == 5;
+}
+static int jam_is_attack(uint32_t seq) {
+    uint32_t g = seq ? rds32(seq + 0x74) : 0;
+    return g && (fx->call_this(0x004937e0u, g, 0, NULL) & 0xff);   // TESAnimGroup::IsAttack
+}
+static int jam_is_loop(uint32_t seq) {
+    uint32_t g = seq ? rds32(seq + 0x74) : 0;
+    unsigned id = g ? rds16(g + 0x10) & 0xff : 0;
+    return id >= 0x4a && id <= 0x4f;   // AttackLoop .. AttackLoopISDown
+}
+// the attack loop timer of a middle-high or high process (game time to the burst's next shot; 0 ends the loop)
+static uint32_t jam_timer(uint32_t actor) {
+    uint32_t proc = rds32(actor + 0x68);
+    return proc && rds32(proc + 0x28) <= 1 ? proc + 0x1d4 : 0;
+}
+static int jam_clip_empty(uint32_t actor) {
+    uint32_t proc = rds32(actor + 0x68);
+    if (!proc || rds32(proc + 0x28) > 1) return 0;
+    uint32_t ammo = rds32(proc + 0x118);   // the clip's inventory entry, count at +4
+    return ammo && rds32(ammo + 4) == 0;
+}
+// as Actor::FiresWeapon plays a jam in place of an attack: the weapon's Jam group, the reload action, the view
+static void jam_start(uint32_t actor, uint32_t weapon) {
+    uint32_t ad = anim_data_3rd(actor);
+    if (!ad || jam_clip_empty(actor) || weapon_of(actor) != weapon) return;
+    uint32_t z = 0;
+    uint32_t group = (fx->call_this(0x0051e2a0u, weapon, 1, &z) & 0xff) + 0x17;   // TESObjectWEAP::GetReloadAnimGroup
+    uint32_t q[4] = {group, 0, 0, 0};
+    uint32_t full = fx->call_this(FNV_ANIM_ACTOR_GROUP, actor, 4, q) & 0xffff;
+    if (fx->call(0x005f2440u, 1, &full) != group) return;   // no Jam animation for this weapon
+    uint32_t a[2] = {group, ad};
+    fx->call_this(0x008b28c0u, actor, 2, a);   // Actor::StartWeaponGroup
+    uint32_t act[2] = {9, rds32(ad + 0xe0 + 4 * 4)};
+    fx->call_this(0x008a73e0u, actor, 2, act);   // the reload action, for the weapon sequence
+    uint32_t v[2] = {full, 1};
+    fx->call_this(rds32(rds32(actor) + 0x4b0), actor, 2, v);   // the first person view's animation
+    // the burst ends: no more shots, and the next attack starts a new one
+    uint32_t t = jam_timer(actor), proc = rds32(actor + 0x68);
+    if (t) wrsf(t, 0.0f);
+    uint32_t no = 0;
+    fx->call_this(rds32(rds32(proc) + 0x6e0), proc, 1, &no);   // sustained fire off
+    if (rds32(proc + 0x28) == 0) wrs8(proc + 0x2f4, 0);         // no forced shot
+    wrs32(actor + 0x110, 0xff);                                 // no queued attack
+    fix_trace("JamAfterShot", "%08X jams after its shot (group %04X)", FORM_ID(actor), full);
+}
+static void jam_play(uint32_t actor, Jam *j) {
+    uint32_t w = j->weapon;
+    memset(j, 0, sizeof *j);
+    jam_start(actor, w);
+}
+static void jam_release_timer(uint32_t actor) {
+    uint32_t t = jam_timer(actor);
+    if (t && rdsf(t) >= 500.0f) wrsf(t, 0.0f);
+}
+
+// RandomBool's answer to whether the attack jams
+int fme_knvse_jam_roll(uint32_t actor, int jams) {
+    jams &= 0xff;
+    if (!jam_on() || !is_actor(actor) || !weapon_of(actor)) return jams;
+    Jam *j = jam_find(actor, 0);
+    if (j && j->attack) {   // a jam waits for its attack and another starts (an NPC's): it jams now, as the game would
+        memset(j, 0, sizeof *j);
+        jam_release_timer(actor);
+        return 1;
+    }
+    if (!jams) return 0;
+    j = jam_find(actor, 1);
+    j->weapon = weapon_of(actor);
+    j->roll = jam_clock(actor);
+    return 0;
+}
+// a shot of the weapon was fired
+void fme_knvse_jam_fired(uint32_t weapon, uint32_t actor) {
+    if (!is_actor(actor)) return;
+    Jam *j = jam_find(actor, 0);
+    if (!j || j->attack) return;
+    int due = j->weapon == weapon && jam_clock(actor) - j->roll < JAM_LIFE;
+    memset(j, 0, sizeof *j);
+    if (!due || !jam_on() || jam_clip_empty(actor)) return;
+    uint32_t seq = jam_key_seq(actor);
+    if (!jam_is_attack(seq) || !jam_playing(seq)) {
+        jam_start(actor, weapon);
+        return;
+    }
+    j->id = FORM_ID(actor);
+    j->weapon = weapon;
+    j->attack = seq;
+    j->last = rdsf(seq + 0x3c);
+    j->shot = jam_clock(actor);
+    uint32_t t = jam_timer(actor);
+    if (t && jam_is_loop(seq)) wrsf(t, 1000.0f);   // no more shots, and the loop is not ended (it ends at 0)
+}
+// the player presses attack (PlayerCharacter::CheckUserInputAttacks): nonzero when the waiting jam plays instead
+int fme_knvse_jam_press(uint32_t pl) {
+    Jam *j = jam_find(pl, 0);
+    if (!j || !j->attack) return 0;
+    uint32_t proc = rds32(pl + 0x68);
+    if (proc && (fx->call_this(rds32(rds32(proc) + 0x6dc), proc, 0, NULL) & 0xff)) return 0;   // sustained fire
+    jam_play(pl, j);
+    return 1;
+}
+static void jam_frame(void) {
+    for (int i = 0; i < NJAM; i++) {
+        Jam *j = &jams[i];
+        if (!j->id) continue;
+        uint32_t actor = fx->lookup_form(j->id);
+        if (!actor || !is_actor(actor) || !rds32(actor + 0x68)) {
+            memset(j, 0, sizeof *j);
+            continue;
+        }
+        float now = jam_clock(actor);
+        if (!j->attack) {   // a roll no shot followed
+            if (now - j->roll > JAM_LIFE || now < j->roll) memset(j, 0, sizeof *j);
+            continue;
+        }
+        uint32_t seq = jam_key_seq(actor);
+        float t = seq ? rdsf(seq + 0x3c) : 0.0f;
+        int ended = seq != j->attack || !jam_playing(seq) || t >= rdsf(seq + 0x30)
+            || (rds32(seq + 0x24) == 0 && t < j->last - 0.01f)   // a loop went around
+            || now - j->shot > JAM_LIFE || now < j->shot;
+        if (!ended) {
+            j->last = t;
+            continue;
+        }
+        if (weapon_of(actor) == j->weapon) jam_play(actor, j);
+        else {
+            memset(j, 0, sizeof *j);
+            jam_release_timer(actor);
+        }
+    }
 }
