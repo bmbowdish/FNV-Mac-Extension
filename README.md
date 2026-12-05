@@ -28,7 +28,7 @@ extender load as they are. Mods are never modified.
   blend smoothing (`bBlendSmoothing`, `fBlendSmoothness`, the `noBlendSmoothing` / `noBlend` text keys) with
   `bFixBlendFromPose`, `bFixSpineBlendBug`, `bFixOverlappingBlends` and `bMovementTransitions` (the player's walk and
   run `_start` / `_stop` clips, in the third person view; not NPCs' path arrivals) and `bAimTransitions` (the player's
-  `aimis_start` / `aimis_stop` clips). Not done yet: its other engine fixes, additive animations,
+  `aimis_start` / `aimis_stop` clips), `bFixWeaponParentSwitch` and `bEaseWeaponHolster`. Not done yet: its other engine fixes, additive animations,
   interpolator priorities, `SetAnimTextKeys`, the idle and weapon commands (`ForcePlayIdle`, `EjectWeapon`,
   `ForceFireWeapon`...), KF files inside BSA archives, and its exports for other
   plugins.

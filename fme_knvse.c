@@ -18,7 +18,8 @@
 // bFixAttackISTransition (the player's), bFixGaitSwitch, bFixMovementMorphKeys, bFixNPCLoopingReloads, and its blend smoothing (bBlendSmoothing,
 // fBlendSmoothness, the noBlendSmoothing and noBlend text keys) with bFixBlendFromPose, bFixSpineBlendBug,
 // bFixOverlappingBlends, bMovementTransitions (the player's _start / _stop clips, in the third person view) and
-// bAimTransitions (the player's aim-in-the-sights _start / _stop clips). The others
+// bAimTransitions (the player's aim-in-the-sights _start / _stop clips), bFixWeaponParentSwitch and
+// bEaseWeaponHolster. The others
 // are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
@@ -1402,7 +1403,9 @@ void fme_knvse_transition(CPU *c, uint32_t ad) {
     if (trace < 0) trace = getenv("FME_TRACE_KNVSE") != NULL;
     if (trace) {
         static int n;
-        if (n++ < 400)
+        static int cap = -1;
+        if (cap < 0) cap = getenv("FME_TRACE_KNVSE_MAX") ? atoi(getenv("FME_TRACE_KNVSE_MAX")) : 400;
+        if (n++ < cap)
             fx->log("kNVSE: %08X %s group %04X type %d: %s%s%s", FORM_ID(AD_ACTOR(ad)), ad_is_1st(ad) ? "1st" : "3rd",
                     group, seqtype, dest && SEQ_NAME(dest) ? SEQ_NAME(dest) : "(none)", chosen ? " -> " : "",
                     chosen && SEQ_NAME(chosen) ? SEQ_NAME(chosen) : "");
@@ -4473,4 +4476,315 @@ uint32_t fme_knvse_aim_fire_state(uint32_t seq, uint32_t state) {
     if (!pl || !mgr || (mgr != (ad3 ? AD_MGR(ad3) : 0) && mgr != (ad1 ? AD_MGR(ad1) : 0))) return state;
     uint32_t view = player_in_1st() ? ad1 : ad3;
     return view && ac_get(AD_SEQ(view, 4), NULL) ? 2 : state;
+}
+
+// ---- bFixWeaponParentSwitch and bEaseWeaponHolster (with blend smoothing): the Weapon node changes parent at an
+// equip's Attach key (holster to right hand) and an unequip's Detach key, and its track in the KF switches space
+// there too, but the two rarely agree to the frame: the weapon flies off for a frame or two, or (a track that switches
+// a key late) flashes in front of the body. In the blend of the Weapon node (NiBlendTransformInterpolator::Update,
+// 0xa41110), an equip or unequip track is held on its own side of the switch for as long as the node has the parent
+// the track hasn't reached yet (a track's switch: its key at the text key, or a later key within a frame that jumps
+// four times as far). Animations that hold the weapon in the hand (a weapon type's groups but equip, unequip and
+// holster) are left out of the blend while the node is not on the hand (a holstered rifle pulled out by an armed run
+// on a switch to the third person view). bEaseWeaponHolster: at the Detach, the weapon moves from where the hand let
+// it go into its holster over 0.15 s instead of jumping there.
+#define HOLSTER_EASE 0.15f
+typedef struct {
+    uint32_t seq, interp;
+    int8_t state;   // 0 not looked at, 1 has a switch, -1 none
+    uint8_t to_hand;
+    float last_old, sw;
+} WSwitch;
+#define NWSW 1024
+static WSwitch wsw[NWSW];
+static pthread_mutex_t wsw_lock = PTHREAD_MUTEX_INITIALIZER;
+static int wps_groups(int *eq, int *uneq, int *hol) {
+    static int e = -2, u, h;
+    if (e == -2) groups_init(), e = group_named("Equip"), u = group_named("Unequip"), h = group_named("Holster");
+    *eq = e, *uneq = u, *hol = h;
+    return e >= 0 && u >= 0;
+}
+static uint32_t weapon_name, hand_name;   // NiFixedString handles: one per text
+static int is_weapon_node(uint32_t node) {
+    uint32_t n = node ? rds32(node + 8) : 0;
+    if (!n) return 0;
+    if (weapon_name) return n == weapon_name;
+    const char *s = gp(n);
+    if (s && !strcmp(s, "Weapon")) {
+        weapon_name = n;
+        return 1;
+    }
+    return 0;
+}
+static int on_right_hand(uint32_t node) {
+    int d = 0;
+    for (uint32_t p = rds32(node + 0x18); p && d < 16; p = rds32(p + 0x18), d++) {
+        uint32_t n = rds32(p + 8);
+        if (hand_name ? n == hand_name : (n && gp(n) && !strcmp(gp(n), "Bip01 R Hand") && (hand_name = n))) return 1;
+    }
+    return 0;
+}
+// the first Attach / Detach line of a text key: 1 attach, 0 detach, -1 none
+static int switch_key(const char *t) {
+    while (t && *t) {
+        while (*t == '\r' || *t == '\n')
+            t++;
+        if (!strncasecmp(t, "Attach", 6)) return 1;
+        if (!strncasecmp(t, "Detach", 6)) return 0;
+        t += strcspn(t, "\r\n");
+    }
+    return -1;
+}
+static float q_step(uint32_t a, uint32_t b) {   // the angle between two rotation keys' quaternions (w x y z at +4)
+    float d = 0;
+    for (int i = 0; i < 4; i++)
+        d += rdsf(a + 4 + 4 * i) * rdsf(b + 4 + 4 * i);
+    d = fabsf(d);
+    return 2 * acosf(d > 1 ? 1 : d);
+}
+static float p_step(uint32_t a, uint32_t b) {
+    float x = rdsf(a + 4) - rdsf(b + 4), y = rdsf(a + 8) - rdsf(b + 8), z = rdsf(a + 12) - rdsf(b + 12);
+    return sqrtf(x * x + y * y + z * z);
+}
+// one track's switch (keys of size `size` from `keys`): updates *last_old and *sw
+static void track_switch(uint32_t keys, unsigned n, unsigned size, int rot, float tk, float *last_old, float *sw) {
+    unsigned at = 0, largest = 0;
+    float big = -1;
+    for (unsigned i = 1; i < n; i++) {
+        float kt = rdsf(keys + size * i);
+        if (kt < tk - 1e-3f) continue;
+        if (kt > tk + 1.0f / 30 + 2e-3f) break;
+        if (!at && kt <= tk + 1e-3f) at = i;
+        uint32_t a = keys + size * i, b = keys + size * (i - 1);
+        float st = rot ? q_step(a, b) : p_step(a, b);
+        if (st > big) largest = i, big = st;
+    }
+    if (!at) return;
+    uint32_t a = keys + size * at, b = keys + size * (at - 1);
+    unsigned k = largest != at && big > 4 * (rot ? q_step(a, b) : p_step(a, b)) ? largest : at;
+    float lo = rdsf(keys + size * (k - 1)), s = rdsf(keys + size * k);
+    if (lo < *last_old) *last_old = lo;
+    if (s > *sw) *sw = s;
+}
+static WSwitch wps_switch(uint32_t seq, uint32_t interp) {
+    uint32_t h = ((seq * 2654435761u) ^ (interp * 40503u)) % NWSW;
+    pthread_mutex_lock(&wsw_lock);
+    WSwitch w = wsw[h];
+    pthread_mutex_unlock(&wsw_lock);
+    if (w.seq == seq && w.interp == interp && w.state) return w;
+    w = (WSwitch){seq, interp, -1, 0, 0, 0};
+    uint32_t arr, d = transform_data(interp);
+    int n = kf_keys(seq, &arr), to = -1;
+    float tk = 0;
+    for (int i = 0; i < n && to < 0; i++)
+        if ((to = switch_key(gp(rds32(arr + 8 * i + 4)))) >= 0) tk = rdsf(arr + 8 * i);
+    if (to >= 0 && d) {
+        float lo = INFINITY, sw = -INFINITY;
+        unsigned np = rds16(d + 0xa), nr = rds16(d + 8);
+        if (np && rds8(d + 0x1d) && rds32(d + 0x24) >= 0x10000) track_switch(rds32(d + 0x24), np, rds8(d + 0x1d), 0, tk, &lo, &sw);
+        if (nr && rds8(d + 0x1c) && rds32(d + 0x20) >= 0x10000 && rds32(d + 0x10) != 4)   // not Euler
+            track_switch(rds32(d + 0x20), nr, rds8(d + 0x1c), 1, tk, &lo, &sw);
+        if (lo != INFINITY) {
+            w.state = 1, w.to_hand = (uint8_t)to, w.last_old = lo, w.sw = sw;
+            static int n;
+            if (n++ < 10)
+                fix_trace("WeaponParentSwitch", "%s: %s key at %.3f, the Weapon track switches between %.3f and %.3f", SEQ_NAME(seq),
+                          to ? "Attach" : "Detach", tk, lo, sw);
+        }
+    }
+    pthread_mutex_lock(&wsw_lock);
+    wsw[h] = w;
+    pthread_mutex_unlock(&wsw_lock);
+    return w;
+}
+// per-update: items left out (their ease spinners, put back after the update)
+static __thread struct {
+    uint32_t b;
+    int n;
+    uint8_t idx[8];
+    float spin[8];
+} wps_out;
+static int wps_on(void) {
+    return FIX_ON("bFixWeaponParentSwitch") && blend_on();
+}
+// before the update
+void fme_knvse_wps_pre(uint32_t b, uint32_t target) {
+    wps_out.b = 0;
+    if (!is_weapon_node(target) || !wps_on()) return;
+    int eq, uneq, hol;
+    if (!wps_groups(&eq, &uneq, &hol)) return;
+    int hand = on_right_hand(target), has_parent = rds32(target + 0x18) != 0, mc = rds8(b + 0xc) & 1;
+    unsigned size = BL_SIZE(b), single = rds8(b + 0xf);
+    wps_out.b = b, wps_out.n = 0;
+    for (unsigned i = 0; i < size; i++) {
+        uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+        uint32_t seq = interp ? seq_map_get(interp) : 0;
+        unsigned g = seq ? SEQ_GROUP(seq) : 0xffff;
+        if (g == 0xffff) continue;
+        int base = (int)(g & 0xff), handtype = (int)((g >> 8) & 0xf);
+        if (base == eq || base == uneq) {
+            if (!mc) continue;
+            WSwitch w = wps_switch(seq, interp);
+            if (w.state != 1) continue;
+            float t = rdsf(it + 0x14), t2 = hand != w.to_hand ? fminf(t, w.last_old) : fmaxf(t, w.sw);
+            if (t2 != t) {
+                wrsf(it + 0x14, t2);
+                if (BL_COUNT(b) == 1 && i == single) wrsf(b + 0x20, t2);
+            }
+        } else if (handtype && base != hol && !hand && has_parent && wps_out.n < 8 && rdsf(it + 0x10) != 0) {
+            wps_out.idx[wps_out.n] = (uint8_t)i, wps_out.spin[wps_out.n++] = rdsf(it + 0x10);
+            wrsf(it + 0x10, 0);
+        }
+    }
+    if (wps_out.n) wrs8(b + 0xc, rds8(b + 0xc) | 0x10);   // normalized weights to be worked out again
+}
+// bEaseWeaponHolster's state per Weapon node
+typedef struct {
+    uint32_t node, parent;
+    int on_hand, easing;
+    float elapsed, last_time, toff[3], roff[4], last_t[3], last_r[4];
+} Holster;
+static Holster holsters[32];
+static pthread_mutex_t hol_lock = PTHREAD_MUTEX_INITIALIZER;
+static void qmul(const float *a, const float *b, float *o) {   // w x y z
+    float r[4] = {a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3], a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+                  a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1], a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0]};
+    memcpy(o, r, sizeof r);
+}
+static void qnorm(float *q) {
+    float l = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (l > 0)
+        for (int i = 0; i < 4; i++)
+            q[i] /= l;
+}
+static void m2q(const float m[3][3], float *q) {   // Shoemake: rotation matrix to quaternion
+    float tr = m[0][0] + m[1][1] + m[2][2];
+    if (tr > 0) {
+        float r = sqrtf(tr + 1);
+        q[0] = 0.5f * r, r = 0.5f / r;
+        q[1] = (m[2][1] - m[1][2]) * r, q[2] = (m[0][2] - m[2][0]) * r, q[3] = (m[1][0] - m[0][1]) * r;
+    } else {
+        int i = 0;
+        if (m[1][1] > m[0][0]) i = 1;
+        if (m[2][2] > m[i][i]) i = 2;
+        int j = (i + 1) % 3, k = (j + 1) % 3;
+        float r = sqrtf(m[i][i] - m[j][j] - m[k][k] + 1);
+        q[1 + i] = 0.5f * r, r = 0.5f / r;
+        q[0] = (m[k][j] - m[j][k]) * r;
+        q[1 + j] = (m[j][i] + m[i][j]) * r;
+        q[1 + k] = (m[k][i] + m[i][k]) * r;
+    }
+}
+static void world_of(uint32_t node, float m[3][3], float *t, float *s) {   // NiAVObject world: rotate +0x68, translate +0x8c, scale +0x98
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            m[r][c] = rdsf(node + 0x68 + 4 * (3 * r + c));
+    for (int i = 0; i < 3; i++)
+        t[i] = rdsf(node + 0x8c + 4 * i);
+    *s = rdsf(node + 0x98);
+}
+static int has_detach_item(uint32_t b) {
+    int eq, uneq, hol;
+    wps_groups(&eq, &uneq, &hol);
+    for (unsigned i = 0; i < BL_SIZE(b); i++) {
+        uint32_t it = BL_ITEM(b, i), interp = rds32(it), seq = interp ? seq_map_get(interp) : 0;
+        if (!seq || SEQ_GROUP(seq) == 0xffff || (int)(SEQ_GROUP(seq) & 0xff) != uneq) continue;
+        WSwitch w = wps_switch(seq, interp);
+        if (w.state == 1 && !w.to_hand) return 1;
+    }
+    return 0;
+}
+// after the update (value: the NiQuatTransform result, translate +0, rotate w x y z +0xc): -1, or the result's validity
+int fme_knvse_wps_post(uint32_t b, uint32_t target, uint32_t value, float time) {
+    if (wps_out.b == b && wps_out.n) {
+        for (int i = 0; i < wps_out.n; i++)
+            wrsf(BL_ITEM(b, wps_out.idx[i]) + 0x10, wps_out.spin[i]);
+        wrs8(b + 0xc, rds8(b + 0xc) | 0x10);
+    }
+    wps_out.b = 0;
+    if (!value || !is_weapon_node(target) || !wps_on() || !FIX_ON("bEaseWeaponHolster")) return -1;
+    pthread_mutex_lock(&hol_lock);
+    Holster *h = NULL;
+    for (int i = 0; i < 32 && !h; i++)
+        if (holsters[i].node == target) h = &holsters[i];
+    for (int i = 0; i < 32 && !h; i++)
+        if (!holsters[i].node) h = &holsters[i], *h = (Holster){.node = target};
+    if (!h) h = &holsters[target % 32], *h = (Holster){.node = target};
+    uint32_t parent = rds32(target + 0x18);
+    int was = h->on_hand, moved = parent != h->parent, ret = -1;
+    // the time this update is given doesn't move for a blend its manager times (its items carry the times): a clock
+    // of our own, which runs on while the game is paused (the ease is then over when it goes on)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    (void)time;
+    float now = (float)fmod((double)ts.tv_sec, 100000.0) + (float)(ts.tv_nsec * 1e-9), dt = h->last_time ? now - h->last_time : 1;
+    h->last_time = now, h->parent = parent, h->on_hand = on_right_hand(target);
+    float T[3], R[4];
+    for (int i = 0; i < 3; i++)
+        T[i] = rdsf(value + 4 * i);
+    for (int i = 0; i < 4; i++)
+        R[i] = rdsf(value + 0xc + 4 * i);
+    int tv = T[0] != -INFINITY, rv = R[1] != -INFINITY;
+    int from_last = h->easing && !moved && !tv && !rv;   // nothing left in the blend in the middle of the ease
+    if (!(tv && rv) && !from_last) {
+        h->easing = 0;
+        goto out;
+    }
+    if (from_last) memcpy(T, h->last_t, sizeof T), memcpy(R, h->last_r, sizeof R);
+    if (moved) {
+        h->easing = 0;
+        if (!was || !parent || h->on_hand || dt < 0 || dt >= HOLSTER_EASE || !has_detach_item(b)) goto out;
+        float pm[3][3], pt[3], ps, wm[3][3], wt[3], ws;
+        world_of(parent, pm, pt, &ps);
+        world_of(target, wm, wt, &ws);   // still where the hand had it: the last update's
+        if (!(ps > 0)) goto out;
+        float lm[3][3], lt[3], off[3] = {wt[0] - pt[0], wt[1] - pt[1], wt[2] - pt[2]};
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < 3; c++)
+                lm[r][c] = pm[0][r] * wm[0][c] + pm[1][r] * wm[1][c] + pm[2][r] * wm[2][c];   // parent^T * world
+        for (int a = 0; a < 3; a++)
+            lt[a] = (pm[0][a] * off[0] + pm[1][a] * off[1] + pm[2][a] * off[2]) / ps;
+        float lq[4], bq[4] = {R[0], R[1], R[2], R[3]}, inv[4];
+        m2q(lm, lq);
+        qnorm(lq), qnorm(bq);
+        inv[0] = bq[0], inv[1] = -bq[1], inv[2] = -bq[2], inv[3] = -bq[3];
+        qmul(lq, inv, h->roff);
+        if (h->roff[0] < 0)
+            for (int i = 0; i < 4; i++)
+                h->roff[i] = -h->roff[i];
+        for (int i = 0; i < 3; i++)
+            h->toff[i] = lt[i] - T[i];
+        h->elapsed = 0, h->easing = 1;
+        static int n;
+        if (n++ < 10) fix_trace("EaseWeaponHolster", "weapon %08X eases into its holster from %.1f units away", target, sqrtf(h->toff[0] * h->toff[0] + h->toff[1] * h->toff[1] + h->toff[2] * h->toff[2]));
+    } else if (h->easing && dt > 0)
+        h->elapsed += dt;
+    if (!h->easing) goto out;
+    memcpy(h->last_t, T, sizeof T), memcpy(h->last_r, R, sizeof R);
+    float p = h->elapsed / HOLSTER_EASE;
+    if (p >= 1) {
+        h->easing = 0;
+        if (from_last) {
+            for (int i = 0; i < 3; i++)
+                wrsf(value + 4 * i, T[i]);
+            for (int i = 0; i < 4; i++)
+                wrsf(value + 0xc + 4 * i, R[i]);
+            ret = 1;
+        }
+        goto out;
+    }
+    float rem = (1 - p) * (1 - p) * (1 - p), th = acosf(h->roff[0] > 1 ? 1 : h->roff[0]), sv = sinf(th), part[4], out_r[4];
+    part[0] = cosf(rem * th);
+    for (int i = 1; i < 4; i++)
+        part[i] = sv > 1e-6f ? h->roff[i] / sv * sinf(rem * th) : 0;
+    qmul(part, R, out_r);
+    qnorm(out_r);
+    for (int i = 0; i < 3; i++)
+        wrsf(value + 4 * i, T[i] + h->toff[i] * rem);
+    for (int i = 0; i < 4; i++)
+        wrsf(value + 0xc + 4 * i, out_r[i]);
+    if (from_last) ret = 1;
+out:
+    pthread_mutex_unlock(&hol_lock);
+    return ret;
 }

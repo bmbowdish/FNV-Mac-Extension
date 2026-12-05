@@ -187,7 +187,7 @@ a3a62c { void fme_knvse_accum_calc_after(uint32_t); fme_knvse_accum_calc_after(R
 # kNVSE bBlendSmoothing: sequences leaving a bone's blend fade; the bone's normalized weights are smoothed
 a30562 { int fme_knvse_blend_detach(uint32_t, uint32_t); if (fme_knvse_blend_detach(R_ecx, R_eax)) goto L_a3056d; }
 a30948 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_blend_attach(uint32_t, uint32_t, uint32_t); fme_knvse_blend_attach(R_ecx, R_eax, R_edi); c->esp = e_; }
-a41110 { void fme_knvse_blend_update(uint32_t); fme_knvse_blend_update(R_ecx); }
+a41110 { void fme_knvse_blend_update(uint32_t); fme_knvse_blend_update(R_ecx); void fme_knvse_wps_pre(uint32_t, uint32_t); fme_knvse_wps_pre(R_ecx, rd32(R_esp + 8)); }
 a4114c { void fme_knvse_blend_smooth(uint32_t, float); fme_knvse_blend_smooth(R_esi, rdsf(R_esp + 8)); }
 # kNVSE bFixBlendFromPose: sections cut off at once are recorded; the start that follows eases in instead of blending from a still pose
 496208 { void fme_knvse_cut(uint32_t, uint32_t, float); fme_knvse_cut(rd32(R_ebp + 0xfffffff8u), rd32(R_esp), rdsf(R_esp + 4)); }
@@ -211,3 +211,6 @@ a2f800 { if (rd32(R_esp) == 0x4953e4u) { int fme_knvse_blend_from_pose(uint32_t,
 492e18 { uint32_t fme_knvse_mt_root_state(uint32_t, uint32_t); R_eax = fme_knvse_mt_root_state(R_ecx, R_eax); }
 # kNVSE bAimTransitions: the player's aim clips (switch: at 4949a0 above; clock: at 491b20 above)
 89438d { uint32_t fme_knvse_aim_fire_state(uint32_t, uint32_t); R_eax = fme_knvse_aim_fire_state(R_ecx, R_eax); }
+# kNVSE bFixWeaponParentSwitch / bEaseWeaponHolster: after the Weapon node's blend (single and several items)
+a41136 { int fme_knvse_wps_post(uint32_t, uint32_t, uint32_t, float); int r_ = fme_knvse_wps_post(R_esi, rd32(R_esp + 0xc), rd32(R_esp + 0x10), rdsf(R_esp + 8)); if (r_ >= 0) R_eax = (R_eax & ~0xffu) | (uint32_t)r_; }
+a41165 { int fme_knvse_wps_post(uint32_t, uint32_t, uint32_t, float); int r_ = fme_knvse_wps_post(R_esi, rd32(R_esp + 0xc), rd32(R_esp + 0x10), rdsf(R_esp + 8)); if (r_ >= 0) R_eax = (R_eax & ~0xffu) | (uint32_t)r_; }
