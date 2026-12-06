@@ -222,3 +222,5 @@ a41165 { int fme_knvse_add_post(uint32_t, uint32_t, uint32_t, float, int); uint3
 893891 { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_jam_roll(uint32_t, int); int r_ = fme_knvse_jam_roll(rd32(R_ebp + 0xffffffc8u), (int)R_eax); c->esp = e_; R_eax = (R_eax & ~0xffu) | (uint32_t)r_; }
 893ff3 { uint32_t e_ = c->esp; c->esp = R_esp; int fme_knvse_jam_roll(uint32_t, int); int r_ = fme_knvse_jam_roll(rd32(R_ebp + 0xffffff4cu), (int)R_eax); c->esp = e_; R_eax = (R_eax & ~0xffu) | (uint32_t)r_; }
 8badee { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_jam_fired(uint32_t, uint32_t); fme_knvse_jam_fired(rd32(R_ebp + 0xffffff8cu), rd32(R_ebp + 0xffffff60u)); c->esp = e_; }
+4994f6 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; int fme_knvse_stop_intercept(uint32_t, uint32_t); int k_ = fme_knvse_stop_intercept(R_ecx, rd32(R_ebp + 8)); c->esp = e_; c->ebp = b_; if (k_) { R_eax = 0; goto L_49979c; } }
+8885c9 { uint32_t e_ = c->esp, b_ = c->ebp; c->esp = R_esp; c->ebp = R_ebp; void fme_knvse_actor_update(uint32_t); fme_knvse_actor_update(rd32(R_ebp + 0xfffffff8u)); c->esp = e_; c->ebp = b_; }

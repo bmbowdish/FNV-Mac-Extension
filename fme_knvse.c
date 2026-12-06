@@ -8,7 +8,7 @@
 //   - its script commands at its opcodes (base 0x3920, the order kNVSE registers them in) with its parameter types,
 //     and the plugin itself as "kNVSE", version 46, for IsPluginInstalled / GetPluginVersion / PluginVersion;
 //   - its text keys in KF files (Script:, scriptLine:, SoundPath:) and its events for SetEventHandler
-//     (kNVSE:OnMoveFlagsChange, kNVSE:OnSneak ... kNVSE:OnTurnRightEnd).
+//     (kNVSE:OnMoveFlagsChange, kNVSE:OnSneak ... kNVSE:OnTurnRightEnd, and the three below at fme_knvse_transition).
 // kNVSE's documentation and source were read to learn those interfaces (names, opcodes, parameter types, folder and key
 // conventions) and the game's own functions it calls. None of its code is copied or translated here. Some of its
 // engine fixes are written here at the game sites kNVSE patches ("engine fixes", at the end): bFixIdleStrafing,
@@ -23,8 +23,9 @@
 // bFixMissingPrnKey and bFixWrongPrnKey; and bJamAfterShot (off by default); and bFixWeaponHandBlend, reduced (the
 // weapon blended relative to the hand the animations agree on, with the weaponSpace text keys; not its fix for sparse
 // keys) and bKeepLeftHandOnWeapon (two-bone IK on the left arm). Also its commands (idle, weapon,
-// priority, SetAnimTextKeys), additive animations, and override KFs packed in the game's open BSA archives. The other
-// fixes are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
+// priority, SetAnimTextKeys), additive animations, override KFs packed in the game's open BSA archives, and its
+// script events kNVSE:InterceptPlayAnimGroup, kNVSE:InterceptStopSequence and kNVSE:OnActorUpdate. Every fix setting
+// in kNVSE.ini changes something here; its log level settings and its exports for other plugins are not written.
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
 // AnimData::TransitionToSequence (0x4949a0). hooks.txt runs fme_knvse_transition at the four calls kNVSE also takes
@@ -1597,6 +1598,83 @@ void fme_knvse_mt_start_after(uint32_t ad);
 uint32_t fme_knvse_mt_root_state(uint32_t seq, uint32_t state);
 // ---- the hook: AnimData::TransitionToSequence(sequence, group, sequence type), ecx the anim data ----
 static int replaying;
+// ---- kNVSE's script events that steer animations (handlers set with SetEventHandler, results with
+// SetFunctionValue), run on the game's thread only:
+// kNVSE:InterceptPlayAnimGroup (group ID, sequence path), on the actor, as a group starts (after kNVSE's own override
+//   is chosen): a number plays that group's sequence instead (255: play the one chosen), a string loads and plays that
+//   KF. The first handler with a result that works decides.
+// kNVSE:InterceptStopSequence (sequence type), on the actor, as a sequence type is to stop (AnimData, 0x4994f0): a
+//   non-zero number keeps it playing.
+// kNVSE:OnActorUpdate, on the actor, before its animations update (0x8885c9); for an actor updated on a worker
+//   thread, at the extension's next frame step on the game's thread.
+int fme_plugin_event_result(const char *name, uint32_t this_obj, const Val *args, int nargs,
+                            int (*take)(void *ctx, int kind, double num, const char *str), void *ctx);   // fme_expr.c
+static uint32_t group_sequence(uint32_t ad, unsigned gid);
+typedef struct {
+    uint32_t ad, seq;
+    int skip;
+} PlayIntercept;
+static int intercept_play_take(void *ctx, int kind, double num, const char *str) {
+    PlayIntercept *pi = ctx;
+    if (kind == 1) {
+        unsigned g = (unsigned)(int)num;
+        if ((g & 0xff) == 0xff) pi->skip = 1;
+        else pi->seq = group_sequence(pi->ad, g);
+        return 0;
+    }
+    if (str && *str && (pi->seq = actor_sequence(pi->ad, str))) return 0;
+    return 1;
+}
+static uint32_t intercept_play(uint32_t ad, uint32_t dest, int group) {
+    if (!dest || !is_main()) return 0;
+    const char *nm = SEQ_NAME(dest);
+    Val a[2] = {{.type = V_NUM, .n = group & 0xff}, {.type = V_STR, .s = (char *)(nm ? nm : "")}};
+    PlayIntercept pi = {ad, 0, 0};
+    fme_plugin_event_result("kNVSE:InterceptPlayAnimGroup", AD_ACTOR(ad), a, 2, intercept_play_take, &pi);
+    return pi.skip || pi.seq == dest || !pi.seq || SEQ_GROUP(pi.seq) == 0xffff ? 0 : pi.seq;
+}
+static int intercept_stop_take(void *ctx, int kind, double num, const char *str) {
+    (void)str;
+    if (kind != 1) return 1;
+    *(int *)ctx = num != 0;
+    return 0;
+}
+// 1: the sequence type keeps playing
+int fme_knvse_stop_intercept(uint32_t ad, uint32_t seqtype) {
+    if (!fx || !ad || !is_main() || !is_actor(AD_ACTOR(ad))) return 0;
+    Val a[1] = {{.type = V_NUM, .n = seqtype}};
+    int keep = 0;
+    fme_plugin_event_result("kNVSE:InterceptStopSequence", AD_ACTOR(ad), a, 1, intercept_stop_take, &keep);
+    return keep;
+}
+// off the game's thread (the high process actors update on worker threads) the actor is noted, and its event is sent
+// from the game's thread later in the frame (actor_updates_frame), once per actor
+static uint32_t upd_pending[256];
+static int nupd;
+static pthread_mutex_t upd_lock = PTHREAD_MUTEX_INITIALIZER;
+void fme_knvse_actor_update(uint32_t actor) {
+    if (!fx || !actor) return;
+    if (is_main()) {
+        fme_plugin_event("kNVSE:OnActorUpdate", actor, NULL, 0);
+        return;
+    }
+    pthread_mutex_lock(&upd_lock);
+    int i;
+    for (i = 0; i < nupd && upd_pending[i] != actor; i++)
+        ;
+    if (i == nupd && nupd < 256) upd_pending[nupd++] = actor;
+    pthread_mutex_unlock(&upd_lock);
+}
+static void actor_updates_frame(void) {
+    uint32_t list[256];
+    pthread_mutex_lock(&upd_lock);
+    int n = nupd;
+    memcpy(list, upd_pending, sizeof(uint32_t) * (size_t)n);
+    nupd = 0;
+    pthread_mutex_unlock(&upd_lock);
+    for (int i = 0; i < n; i++)
+        if (is_actor(list[i])) fme_plugin_event("kNVSE:OnActorUpdate", list[i], NULL, 0);
+}
 void fme_knvse_transition(CPU *c, uint32_t ad) {
     if (!fx) fx = fme_api();
     if (!scanned) ensure_scanned();
@@ -1640,6 +1718,16 @@ void fme_knvse_transition(CPU *c, uint32_t ad) {
     if (chosen) {
         wrs32(c->esp, chosen);
         dest = chosen;
+    }
+    uint32_t got = intercept_play(ad, dest, group);
+    c->esp = sp;
+    if (got) {
+        if (trace) fx->log("kNVSE: InterceptPlayAnimGroup: %s -> %s", dest && SEQ_NAME(dest) ? SEQ_NAME(dest) : "(none)", SEQ_NAME(got));
+        wrs32(c->esp, got);
+        dest = got;
+        group = (int)SEQ_GROUP(got);
+        wrs16(c->esp + 4, (uint16_t)group);
+        poll = 0;
     }
     fme_knvse_rek_start(ad, dest, (unsigned)group);
     uint32_t mt = fme_knvse_mt_start(ad, dest, (unsigned)group, seqtype);
@@ -3026,6 +3114,7 @@ void fme_knvse_frame(void) {
     keys_frame();
     poll_frame();
     moves_frame();
+    actor_updates_frame();
     fixes_frame();
     if (++blend_frame % 600 == 0) {
         static double t0;
@@ -3051,7 +3140,7 @@ void fme_knvse_on_load(void) {
 
 // ---- engine fixes: kNVSE's [Anim Fixes] / [Blend Fixes] / [Engine Fixes] settings, written here at the same game
 // sites (hooks.txt). Each one is on while its setting is (GetkNVSESetting / SetkNVSESetting / kNVSE.ini), and changes
-// take effect at once. The fixes built on kNVSE's blend smoothing (its weapon hand blend, parent switch, transitions) are not written.
+// take effect at once.
 static int fix_on(Setting **cache, const char *name) {
     if (!*cache) *cache = setting_named(name);
     return *cache && (*cache)->v != 0;

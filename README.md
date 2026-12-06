@@ -19,7 +19,7 @@ extender load as they are. Mods are never modified.
   (plugin, form ID and conditional `_male` / `_female` / `_1stperson` / `_mod1`..`_mod3` folders), its JSON files
   (`folder`, `mod`, `form`, `condition`, `pollCondition`, `priority`, `matchBaseAnimGroup`),
   `kNVSE_overrides.json`, random, `_order_` and up/down variants, the `Script:`, `scriptLine:` and `SoundPath:` text
-  keys, the `kNVSE:` movement events, `kNVSE.ini` settings, and its 60 script commands under its own opcodes, so
+  keys, the `kNVSE:` movement events, its `kNVSE:InterceptPlayAnimGroup` / `kNVSE:InterceptStopSequence` / `kNVSE:OnActorUpdate` events (a handler's `SetFunctionValue` swaps the group or keeps a sequence; for actors updated on worker threads `OnActorUpdate` comes a little later, on the game's thread), `kNVSE.ini` settings, and its 60 script commands under its own opcodes, so
   mods that check for kNVSE find it (version 46). Seventeen of its engine fixes, each on while its setting is:
   `bFixIdleStrafing`, `bFixBlendAnimMultipliers`, `bFixLoopingReloads`, `bFixReloadStartAllowReloadTweak`,
   `bFixAimUpDownVariants`, `bFixWrongAnimName`, `bFixShortGaitBlend`, `bFixModReloadAnims`,
@@ -31,7 +31,7 @@ extender load as they are. Mods are never modified.
   `aimis_start` / `aimis_stop` clips), `bFixWeaponParentSwitch` and `bEaseWeaponHolster`; and the `respectEndKey` /
   `respectTextKeys` text keys of first person KFs with `bFixWrongAKeyInRespectEndKeyAnim`, `bFixMissingPrnKey` and
   `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE); and `bFixWeaponHandBlend` in part (in a blend where an animation holds the weapon with the left hand only, it is blended relative to the left hand or the body instead of the right hand; the `weaponSpace:` text keys), and `bKeepLeftHandOnWeapon` (two-bone IK keeps the left hand on a two-handed weapon during blends). Additive animations (`SetAnimAdditive`,
-  `IsAnimAdditive`, `SetAnimAdditiveInterpsWeightMult`). Override KFs and JSON files may also be packed in BSA archives the game opens. Not done yet: its other engine fixes and its exports for other plugins. `SetAnimTextKeys` (NVSE array arguments), the bone
+  `IsAnimAdditive`, `SetAnimAdditiveInterpsWeightMult`). Override KFs and JSON files may also be packed in BSA archives the game opens. Not done yet: its log level settings and its exports for other plugins. `SetAnimTextKeys` (NVSE array arguments), the bone
   priority commands (`GetAnimInterpPriority`, `SetAnimInterpPriority`, `CopyAnimPriorities`) and its idle and weapon commands (`ForcePlayIdle`, `ForceStopIdle`, `CreateIdleAnimForm`, `EjectWeapon`,
   `ForceFireWeapon`, `CanFireWeapon`, `EraseCurrentAnimAction`) work.
 - NVSE's script language: expressions (`let`, arrays, strings, `ForEach`), user-defined functions and lambdas, with

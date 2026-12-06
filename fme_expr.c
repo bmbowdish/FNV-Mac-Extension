@@ -2038,6 +2038,7 @@ static uint32_t frame_invoker[48], next_invoker;   // next_invoker: set by the c
 uint32_t fme_invoking_script(uint32_t fn_script) {
     return nframes && frames[nframes - 1].script == fn_script ? frame_invoker[nframes - 1] : 0;
 }
+static int call_had_result;   // whether the last script called set a value (SetFunctionValue)
 static EV call_script(uint32_t id, EV *a, int n, uint32_t this_obj, uint32_t container) {
     uint32_t locals, s = script_of(id, &locals);
     return call_script_s(s, locals, a, n, this_obj, container);
@@ -2078,6 +2079,7 @@ static EV call_script_s(uint32_t s, uint32_t locals, EV *a, int n, uint32_t this
     pending_jump = jump;
     fme_last_script = before;
     Frame f = frames[--nframes];
+    call_had_result = f.has;
     return f.has ? f.result : ev_num(0);
 }
 static int b_function(const FMECall *c, double *r) {   // the Function block: entered once per call, parameters filled
@@ -3880,6 +3882,43 @@ void fme_plugin_event(const char *name, uint32_t this_obj, const Val *args, int 
         *d = (char)tolower((unsigned char)*d);
     if (!event_has_handlers(key)) return;
     dispatch(key, this_obj, args, n);
+}
+// the same, where the handlers' results matter: each result that was set (a number: kind 1, a string: kind 2) goes to
+// `take`, and the next handler runs only while it returns 1 (NVSE's DispatchEventAlt with a result callback)
+int fme_plugin_event_result(const char *name, uint32_t this_obj, const Val *args, int nargs,
+                            int (*take)(void *ctx, int kind, double num, const char *str), void *ctx) {
+    char key[64];
+    snprintf(key, sizeof key, "%s", name);
+    for (char *d = key; *d; d++)
+        *d = (char)tolower((unsigned char)*d);
+    if (!event_has_handlers(key)) return 0;
+    int order[256], n = handlers_for(key, order, 256), ran = 0;
+    uint32_t this_id = this_obj ? FORM_ID(this_obj) : 0;
+    handling++;
+    for (int k = 0; k < n; k++) {
+        const Handler *h = &handlers[order[k]];
+        if (h->removed) continue;
+        if (h->first && (nargs < 1 || args[0].type != V_FORM || !form_matches(args[0].form, h->first, 0))) continue;
+        if (h->second && (nargs < 2 || args[1].type != V_FORM || !form_matches(args[1].form, h->second, 0))) continue;
+        if (!filters_match(h, this_id, args, nargs)) continue;
+        EV ev[15];
+        for (int i = 0; i < nargs; i++)
+            ev[i] = ev_of_val(&args[i]);
+        if (event_depth < 32) event_stack[event_depth] = key;
+        event_depth++;
+        call_had_result = 0;
+        EV res = call_script(h->handler, ev, nargs, this_obj, 0);
+        event_depth--;
+        ran++;
+        int go = 1;
+        if (call_had_result && res.t == T_NUM) go = take(ctx, 1, res.n, NULL);
+        else if (call_had_result && res.t == T_STR) go = take(ctx, 2, 0, res.s);
+        ev_free(&res);
+        if (!go) break;
+    }
+    handling--;
+    handlers_changed();
+    return ran;
 }
 // what a script hears of the event it is handling (GetCurrentEventName, fme_nvse_strings.c)
 const char *fme_current_event(void) {
