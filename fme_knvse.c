@@ -25,7 +25,8 @@
 // keys) and bKeepLeftHandOnWeapon (two-bone IK on the left arm). Also its commands (idle, weapon,
 // priority, SetAnimTextKeys), additive animations, override KFs packed in the game's open BSA archives, and its
 // script events kNVSE:InterceptPlayAnimGroup, kNVSE:InterceptStopSequence and kNVSE:OnActorUpdate. Every fix setting
-// in kNVSE.ini changes something here; its log level settings and its exports for other plugins are not written.
+// in kNVSE.ini changes something here. Its log levels (iConsoleLogLevel, iErrorLogLevel: kNVSE.log and the console)
+// and bWeaponHandBlendDebugLog too, and its three exports for other plugins are C functions (fme_knvse.h).
 //
 // How an override plays: the game's AnimData chooses a sequence for an animation group and passes it to
 // AnimData::TransitionToSequence (0x4949a0). hooks.txt runs fme_knvse_transition at the four calls kNVSE also takes
@@ -49,6 +50,7 @@
 #include "rt32.h"
 #include "fme.h"
 #include "fme_arrays.h"
+#include "fme_knvse.h"
 
 const FMEInterface *fme_api(void);
 uint32_t fme_str_new(const char *s, uint8_t mod);
@@ -56,6 +58,8 @@ uint32_t fme_script_from_source(const char *);
 double fme_call_script_vals(uint32_t s, uint32_t id, uint32_t this_obj, const Val *args, int n);   // fme_expr.c
 void fme_plugin_event(const char *name, uint32_t this_obj, const Val *args, int n);         // fme_expr.c
 static const FMEInterface *fx;
+static void klog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // logging (iConsoleLogLevel)
+static void kerr(const char *fmt, ...) __attribute__((format(printf, 1, 2)));   // errors (iErrorLogLevel)
 
 #define KNVSE_VERSION 46
 #define FORM_ID(f) rds32((f) + 0xc)
@@ -539,7 +543,7 @@ static void bsa_scan(void) {   // the archives the game has open: its list at 0x
             if (*q == '\\') *q = '/';
         if (find_ci(rel, host, sizeof host)) bsa_read(host);
     }
-    if (nbfiles > before) fx->log("kNVSE: %d files under AnimGroupOverride in the game's archives", nbfiles - before);
+    if (nbfiles > before) klog("%d files under AnimGroupOverride in the game's archives", nbfiles - before);
 }
 // a folder (from Data\Meshes) that has archived files under it
 static int bsa_is_dir(const char *rel) {
@@ -777,7 +781,7 @@ static uint32_t compile_condition(const char *text, const char *where) {
     else
         snprintf(src, sizeof src, "scn kNVSECondition\nBegin Function {}\nSetFunctionValue (%s)\nEnd\n", body);
     uint32_t s = fme_script_from_source(src);
-    if (!s) fx->log("kNVSE: the condition of %s didn't compile: %s", where, text);
+    if (!s) kerr("the condition of %s didn't compile: %s", where, text);
     return s;
 }
 static uint32_t form_in_mod(int mod, const char *hex) {
@@ -814,7 +818,7 @@ static void load_json_text(char *text, const char *name, int file_rank) {
     const char *p = text;
     J root;
     if (!jparse(&p, &root, 0) || root.t != 4) {
-        fx->log("kNVSE: %s isn't a JSON array of entries", name);
+        kerr("%s isn't a JSON array of entries", name);
         jfree(&root);
         free(text);
         return;
@@ -833,7 +837,7 @@ static void load_json_text(char *text, const char *name, int file_rank) {
         snprintf(rel, sizeof rel, "AnimGroupOverride\\%s", folder->s);
         int si[2], n = load_folder(rel, 2, prio && prio->t == 2 ? (int)prio->n : 0, si);
         if (!n) {
-            fx->log("kNVSE: %s: folder %s has no _male or _1stperson KF files", name, folder->s);
+            kerr("%s: folder %s has no _male or _1stperson KF files", name, folder->s);
             continue;
         }
         for (int k = 0; k < n; k++) {
@@ -857,7 +861,7 @@ static void load_json_text(char *text, const char *name, int file_rank) {
                 if (one->t != 3 || !form_in_mod(mi, one->s)) bad = 1;
             }
             if (bad) {   // a form id that isn't hex drops the whole entry
-                fx->log("kNVSE: %s entry %d: a form id isn't hexadecimal; entry skipped", name, i + 1);
+                kerr("%s entry %d: a form id isn't hexadecimal; entry skipped", name, i + 1);
                 for (int k = 0; k < n; k++)
                     sets[si[k]].enabled = 0;
                 continue;
@@ -868,7 +872,7 @@ static void load_json_text(char *text, const char *name, int file_rank) {
                 if (fx->lookup_form(id))
                     target_form(id, si, n, 0);
                 else
-                    fx->log("kNVSE: %s entry %d: %s isn't a form of %s", name, i + 1, one->s, mod->s);
+                    kerr("%s entry %d: %s isn't a form of %s", name, i + 1, one->s, mod->s);
             }
         } else
             target_sets(T_ALL, 0, si, n);
@@ -917,7 +921,7 @@ static void scan(void) {
     char root[1200];
     int has_root = find_ci("Data/Meshes/AnimGroupOverride", root, sizeof root);
     if (!has_root && !nbfiles) {
-        fx->log("kNVSE: no Data\\Meshes\\AnimGroupOverride folder");
+        klog("no Data\\Meshes\\AnimGroupOverride folder");
         return;
     }
     if (!has_root) snprintf(root, sizeof root, "/nonexistent");
@@ -997,11 +1001,11 @@ static void scan(void) {
             struct { const char *d_name; } fs_ = {subs[si_]}, *f = &fs_;
             uint32_t id = form_in_mod(mi, f->d_name);
             if (!id) {
-                fx->log("kNVSE: AnimGroupOverride\\%s\\%s isn't a form id folder; skipped", names[i], f->d_name);
+                kerr("AnimGroupOverride\\%s\\%s isn't a form id folder; skipped", names[i], f->d_name);
                 continue;
             }
             if (!fx->lookup_form(id)) {
-                fx->log("kNVSE: AnimGroupOverride\\%s\\%s: no such form in %s", names[i], f->d_name, names[i]);
+                kerr("AnimGroupOverride\\%s\\%s: no such form in %s", names[i], f->d_name, names[i]);
                 continue;
             }
             char r2[800];
@@ -1016,7 +1020,7 @@ static void scan(void) {
         files += sets[i].nf;
     for (int i = 0; i < nn; i++)
         free(names[i]);
-    fx->log("kNVSE: %d override sets, %d KF files, %d JSON files, %d targets", nsets, files, jsons, nentries);
+    klog("%d override sets, %d KF files, %d JSON files, %d targets", nsets, files, jsons, nentries);
 }
 static void ensure_scanned(void) {
     if (scanned || mod_count() <= 0) return;
@@ -1235,7 +1239,7 @@ static uint32_t load_kf(const char *path) {
     if (kf) wrs32(kf_seq(kf) + 4, rds32(kf_seq(kf) + 4) + 1);
     if (!kf) {
         static int w;
-        if (w++ < 50) fx->log("kNVSE: can't load %s", path);
+        if (w++ < 50) kerr("can't load %s", path);
     }
     pthread_mutex_lock(&kf_lock);
     if (nkfs == capkfs) {
@@ -1307,7 +1311,7 @@ static uint32_t actor_sequence(uint32_t ad, const char *path) {
     if (tr) fx->log("kNVSE:   attached: %08X", s);
     if (!s) {
         static int w;
-        if (w++ < 50) fx->log("kNVSE: %s didn't attach to %08X's animations", path, FORM_ID(AD_ACTOR(ad)));
+        if (w++ < 50) kerr("%s didn't attach to %08X's animations", path, FORM_ID(AD_ACTOR(ad)));
     }
     return s;
 }
@@ -1468,7 +1472,7 @@ static void fire_key(TKey *k, uint32_t actor, int fp, const char *anim) {
             fme_call_script_vals(0, id, actor, NULL, 0);
         else {
             static int w;
-            if (w++ < 20) fx->log("kNVSE: text key Script: %s in %s: no such script", k->arg, anim);
+            if (w++ < 20) kerr("text key Script: %s in %s: no such script", k->arg, anim);
         }
     } else if (k->type == 2) {
         if (!k->script) {
@@ -1870,6 +1874,9 @@ static Setting settings[] = {
     {"bFixAimUpDownVariants", 1, 0, 1, 1},
     {"bFixIdleStrafing", 1, 0, 1, 1},
     {"bJamAfterShot", 0, 0, 1, 1},
+    {"iConsoleLogLevel", 1, 0, 2, 0},
+    {"iErrorLogLevel", 1, 0, 2, 0},
+    {"bWeaponHandBlendDebugLog", 0, 0, 1, 1},
 };
 static char legacy_paths[512] = "B42Inject,B42Interact,B42Loot";
 static Setting *setting_named(const char *n) {
@@ -1879,6 +1886,47 @@ static Setting *setting_named(const char *n) {
         if (!strncasecmp(shortn, "Fix", 3) && !strcasecmp(n, shortn + 3)) return &settings[i];
     }
     return NULL;
+}
+
+// ---- logging, as kNVSE.ini's [General] iConsoleLogLevel (what kNVSE did) and iErrorLogLevel (what went wrong) say:
+// 0 nothing, 1 kNVSE.log in the game's folder, 2 kNVSE.log and the console. Both change at once (SetkNVSESetting).
+// The port's own log (FME) gets every line whatever the levels, as it does the other plugins'.
+static pthread_mutex_t klog_lock = PTHREAD_MUTEX_INITIALIZER;
+static void klog_line(const char *level_name, const char *fmt, va_list ap) {
+    char b[1200];
+    vsnprintf(b, sizeof b, fmt, ap);
+    if (!fx) fx = fme_api();
+    fx->log("kNVSE: %s", b);
+    Setting *lv = setting_named(level_name);
+    int level = lv ? (int)lv->v : 1;
+    if (level <= 0) return;
+    static FILE *f;
+    static int opened;
+    pthread_mutex_lock(&klog_lock);
+    if (!opened) {   // new each session, as the DLL's was
+        opened = 1;
+        char path[1200];
+        snprintf(path, sizeof path, "%s/kNVSE.log", rt_game_dir);
+        f = fopen(path, "w");
+    }
+    if (f) {
+        fprintf(f, "%s\n", b);
+        fflush(f);
+    }
+    pthread_mutex_unlock(&klog_lock);
+    if (level >= 2) fx->console_print("kNVSE: %s", b);
+}
+static void klog(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    klog_line("iConsoleLogLevel", fmt, ap);
+    va_end(ap);
+}
+static void kerr(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    klog_line("iErrorLogLevel", fmt, ap);
+    va_end(ap);
 }
 static void settings_load(void) {   // Data\NVSE\Plugins\kNVSE.ini, when the player has one
     char host[1200];
@@ -2008,11 +2056,11 @@ static int script_set(const char *path, int fp, int enable, int poll, uint32_t c
     }
     if (!s->nf) {
         nsets--;
-        fx->log("kNVSE: %s: no KF files (script %08X)", path, script);
+        kerr("%s: no KF files (%s %08X)", path, script ? "script" : "plugin", script);
         return -1;
     }
     qsort(s->f, (size_t)s->nf, sizeof *s->f, file_cmp);
-    fx->log("kNVSE: script %08X registered %s (%d files, %s person)", script, rel, s->nf, fp ? "first" : "third");
+    klog("%s %08X registered %s (%d files, %s person)", script ? "script" : "plugin", script, rel, s->nf, fp ? "first" : "third");
     return si;
 }
 static int c_setweaponanimationpath(const FMECall *c, double *r) {
@@ -2061,9 +2109,29 @@ static int c_setformanimationpath(const FMECall *c, double *r) {
 }
 static int c_copyanimationstoform(const FMECall *c, double *r) {
     ARGS(2);
-    if (!a[0].u || !a[1].u) return 1;
+    (void)c;
+    *r = fme_knvse_copy_animations_to_form(a[0].u, a[1].u);
+    return 1;
+}
+// ---- exports for other plugins: kNVSE.dll exports PluginOverrideFormAnimation, CopyAnimationsToForm and
+// ClearFormAnimations (GetProcAddress) for NVSE plugins to call. The plugins reimplemented here call these instead
+// (fme_knvse.h), with the same arguments: guest TESForm / Script pointers.
+void fme_knvse_override_form_animation(uint32_t form, const char *path, int first_person, int enable, uint32_t condition_script,
+                                       int poll_condition) {
+    if (!form || !path || !*path) return;
+    if (!fx) fx = fme_api();
     ensure_scanned();
-    uint32_t from = FORM_ID(a[0].u), to = FORM_ID(a[1].u);
+    pthread_mutex_lock(&reg_lock);
+    int si = script_set(path, first_person != 0, enable != 0, poll_condition != 0, condition_script ? FORM_ID(condition_script) : 0,
+                        0, 0);
+    if (si >= 0) target_form(FORM_ID(form), &si, 1, 0);
+    pthread_mutex_unlock(&reg_lock);
+}
+int fme_knvse_copy_animations_to_form(uint32_t from_form, uint32_t to_form) {
+    if (!from_form || !to_form) return 0;
+    if (!fx) fx = fme_api();
+    ensure_scanned();
+    uint32_t from = FORM_ID(from_form), to = FORM_ID(to_form);
     pthread_mutex_lock(&reg_lock);
     int n = nentries, copied = 0;
     for (int i = 0; i < n; i++)
@@ -2072,9 +2140,25 @@ static int c_copyanimationstoform(const FMECall *c, double *r) {
             copied++;
         }
     pthread_mutex_unlock(&reg_lock);
-    *r = copied > 0;
-    return 1;
+    return copied > 0;
 }
+int fme_knvse_clear_form_animations(uint32_t form) {   // every override on the form, from folders, JSON or scripts
+    if (!form) return 0;
+    if (!fx) fx = fme_api();
+    ensure_scanned();
+    uint32_t id = FORM_ID(form);
+    pthread_mutex_lock(&reg_lock);
+    int w = 0, cleared = 0;
+    for (int i = 0; i < nentries; i++)
+        if (entries[i].kind == T_FORM && entries[i].key == id)
+            cleared++;
+        else
+            entries[w++] = entries[i];
+    nentries = w;
+    pthread_mutex_unlock(&reg_lock);
+    return cleared > 0;
+}
+
 // kNVSEReset: the folders and JSON files read again; what scripts registered stays
 static int c_knvsereset(const FMECall *c, double *r) {
     (void)c;
@@ -2118,7 +2202,7 @@ static int c_knvsereset(const FMECall *c, double *r) {
         keyinfo[i].has = -1, keyinfo[i].n = 0;
     pthread_mutex_unlock(&key_lock);
     fx->console_print("kNVSE: overrides reloaded (%d sets)", nsets);
-    if (c->script && !fx->is_console()) fx->log("kNVSE: kNVSEReset was called from a script (%08X)", FORM_ID(c->script));
+    if (c->script && !fx->is_console()) klog("kNVSEReset was called from a script (%08X)", FORM_ID(c->script));
     return 1;
 }
 // playing a KF on an actor: attached if needed, then activated (from the start)
@@ -2940,11 +3024,11 @@ int fme_knvse_set_text_keys(uint32_t ref, const char *path, int n, const float *
         seq = kf ? kf_seq(kf) : 0;
     }
     if (!seq) {
-        fx->log("SetAnimTextKeys: animation not found: %s", p);
+        kerr("SetAnimTextKeys: animation not found: %s", p);
         return 0;
     }
     if (rds32(seq + 0x44) != 0) {
-        fx->log("SetAnimTextKeys: %s is playing; text keys can only be set while it does not", p);
+        kerr("SetAnimTextKeys: %s is playing; text keys can only be set while it does not", p);
         return 0;
     }
     uint32_t tk = rds32(seq + 0x20);
@@ -2976,7 +3060,7 @@ int fme_knvse_set_text_keys(uint32_t ref, const char *path, int n, const float *
             wrs32(tk + 0xc, old_n);
             wrs32(tk + 0x10, old_arr);
             wrs32(seq + 0x74, grp);
-            fx->log("SetAnimTextKeys: the game could not read the text keys given for %s", p);
+            kerr("SetAnimTextKeys: the game could not read the text keys given for %s", p);
             return 0;
         }
         wrs32(ng + 4, rds32(ng + 4) + 1);   // the sequence's reference; the old group keeps its own (others may hold it)
@@ -5447,6 +5531,25 @@ static float rot_angle(const float *a, const float *b) {
     float d = fabsf(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
     return 2 * acosf(d > 1 ? 1 : d);
 }
+// bWeaponHandBlendDebugLog: each animation measured, the hand that holds the weapon over which part of it (seconds;
+// both: the hands move together)
+static const char *whb_mode_name(int m, const HSeq *h) {
+    if (m == WS_AUTO) m = h->right ? (h->left ? -3 : WS_RIGHT) : h->left ? WS_LEFT : WS_BODY;
+    return m == -3 ? "both hands" : m == WS_RIGHT ? "right hand" : m == WS_LEFT ? "left hand" : m == WS_OFF ? "off" : "body";
+}
+static void whb_debug_log(const HSeq *h, float begin, float end) {
+    char b[600];
+    int o = 0, m = WS_AUTO;
+    float from = begin;
+    for (int i = 0; i <= h->nkeys && o < (int)sizeof b - 80; i++) {
+        float to = i < h->nkeys ? h->kt[i] : end;
+        if (to < from) to = from;
+        if (to > from || i == h->nkeys)
+            o += snprintf(b + o, sizeof b - (size_t)o, "%s%s %.2f-%.2f", o ? ", " : "", whb_mode_name(m, h), from - begin, to - begin);
+        if (i < h->nkeys) m = h->km[i], from = to;
+    }
+    klog("Weapon hands: %s (%.2f s): %s", SEQ_NAME(h->seq) ? SEQ_NAME(h->seq) : "?", end - begin, b);
+}
 static HSeq hseq_get(uint32_t seq, uint32_t interp, uint32_t weapon, const HChains *hc) {
     uint32_t k = seq ^ (interp * 0x9e3779b1u);
     k ^= k >> 15, k *= 0x85ebca77u, k ^= k >> 13;
@@ -5507,6 +5610,7 @@ static HSeq hseq_get(uint32_t seq, uint32_t interp, uint32_t weapon, const HChai
     if (tr++ < 40)
         fix_trace("WeaponHandBlend", "%s (%08X %08X): weapon moves %.1f / %.2f rad on the right hand, %.1f / %.2f on the left (%.0f away)%s%s", SEQ_NAME(seq), seq, interp,
                   dr, ar, dl, al, reach, h.right ? ", right" : "", h.left ? ", left" : "");
+    if (FIX_ON("bWeaponHandBlendDebugLog")) whb_debug_log(&h, begin, end);
     pthread_mutex_lock(&whb_lock);
     static uint8_t turn;
     int at = -1;
