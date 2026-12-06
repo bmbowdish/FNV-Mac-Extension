@@ -1463,6 +1463,14 @@ static int c_activequest(const FMECall *c, double *r) {
     ret_fid(r, pl ? rds32(pl + 0x6b8) : 0);
     return 1;
 }
+// FailQuest quest: the game's own TESQuest::SetFailed(true) (0x60caf0, thiscall), as JIP LN NVSE calls it
+#define FNV_QUEST_SET_FAILED 0x0060caf0u
+static int c_failquest(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t q = a[0].u, one = 1;
+    if (q && rds8(q + 4) == 0x47) fx->call_this(FNV_QUEST_SET_FAILED, q, 1, &one);
+    return 1;
+}
 static int c_bodypartdata(const FMECall *c, double *r) {
     ARGS(1);
     uint32_t f = a[0].u;
@@ -3193,6 +3201,7 @@ static const struct {
     {"GetCalculatedWeaponDamage", 0, "bd", c_calcdamage},
     {"GetCalculatedWeaponDPS", 0, "bd", c_calcdps},
     {"GetActiveQuest", 1, "", c_activequest},
+    {"FailQuest", 0, "0e", c_failquest},
     {"GetBodyPartData", 1, "3d", c_bodypartdata},
     {"IsInWater", 0, "", c_isinwater},
     {"GetWaterImmersionPerc", 0, "", c_immersion},
@@ -3319,7 +3328,10 @@ static const struct {
     {"SetStickDisabled", 0, "0101", c_none2},
 };
 static uint8_t ret_of[0x8000];
+int fme_knvse_ret_type(uint16_t op);   // fme_knvse.c
 int fme_plugin_ret_type(uint16_t op) {
+    int k = fme_knvse_ret_type(op);
+    if (k >= 0) return k;
     return op < 0x8000 ? ret_of[op] : 0;
 }
 // fills cmd (and p: up to 22 parameters) when this file implements the command
@@ -3341,10 +3353,12 @@ int fme_plugin_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p)
             if (op < 0x8000) ret_of[op] = (uint8_t)impl[i].ret;
             return 1;
         }
-    return 0;
+    int fme_knvse_impl(const char *, uint16_t, FMECommand *, FMEParam *);   // kNVSE's (fme_knvse.c)
+    return fme_knvse_impl(name, op, cmd, p);
 }
 int fme_plugin_has(const char *name) {   // for the mod manager's compatibility report
     for (size_t i = 0; i < sizeof impl / sizeof impl[0]; i++)
         if (!strcasecmp(impl[i].name, name)) return 1;
-    return 0;
+    int fme_knvse_has(const char *);
+    return fme_knvse_has(name);
 }

@@ -492,6 +492,8 @@ void fme_on_load_game(CPU *c) {
     void fme_pc_reset(void);
     load_epoch++;
     fme_pc_reset();   // NVSE's per-mod player controls start over (fme_nvse_controls.c)
+    void fme_knvse_on_load(void);
+    fme_knvse_on_load();   // kNVSE's per-actor animation state (fme_knvse.c)
     {
         void fme_nosave_reset(void);
         fme_nosave_reset();   // ToggleDisableSaves too (fme_jip.c)

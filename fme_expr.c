@@ -2038,6 +2038,7 @@ static uint32_t frame_invoker[48], next_invoker;   // next_invoker: set by the c
 uint32_t fme_invoking_script(uint32_t fn_script) {
     return nframes && frames[nframes - 1].script == fn_script ? frame_invoker[nframes - 1] : 0;
 }
+static int call_had_result;   // whether the last script called set a value (SetFunctionValue)
 static EV call_script(uint32_t id, EV *a, int n, uint32_t this_obj, uint32_t container) {
     uint32_t locals, s = script_of(id, &locals);
     return call_script_s(s, locals, a, n, this_obj, container);
@@ -2078,6 +2079,7 @@ static EV call_script_s(uint32_t s, uint32_t locals, EV *a, int n, uint32_t this
     pending_jump = jump;
     fme_last_script = before;
     Frame f = frames[--nframes];
+    call_had_result = f.has;
     return f.has ? f.result : ev_num(0);
 }
 static int b_function(const FMECall *c, double *r) {   // the Function block: entered once per call, parameters filled
@@ -2175,6 +2177,25 @@ double fme_call_script(uint32_t id, const double *args, int n, uint32_t this_obj
     for (int i = 0; i < n; i++)
         a[i] = ev_num(args[i]);
     EV r = call_script(id, a, n, this_obj, 0);
+    double v = to_num(&r);
+    ev_free(&r);
+    return v;
+}
+
+// for kNVSE's scripts (fme_knvse.c): a script or user function (a Script, or a lambda's form) called on a reference
+// with arguments given as values: by form id (lambdas too), or a Script not in the form table (id 0)
+double fme_call_script_vals(uint32_t s, uint32_t id, uint32_t this_obj, const Val *args, int n) {
+    if (!s && !id) return 0;
+    EV a[8];
+    if (n > 8) n = 8;
+    for (int i = 0; i < n; i++)
+        a[i] = args[i].type == V_STR    ? ev_str(args[i].s)
+               : args[i].type == V_FORM ? ev_form(args[i].form)
+               : args[i].type == V_ARR  ? ev_arr(args[i].arr)
+                                        : ev_num(args[i].n);
+    EV r = id ? call_script(id, a, n, this_obj, 0) : call_script_s(s, 0, a, n, this_obj, 0);
+    for (int i = 0; i < n; i++)
+        ev_free(&a[i]);
     double v = to_num(&r);
     ev_free(&r);
     return v;
@@ -2295,7 +2316,7 @@ static int c_getselfalt(const FMECall *c, double *r) {
 }
 // PluginVersion name version: a script's statement of what it needs. Nothing happens when the plugin is there and new
 // enough ("nvse": the packed version, 6.4.9 here; the plugins whose commands run natively: JIP LN NVSE 5730,
-// JohnnyGuitarNVSE 528). Otherwise a message box says so, once per plugin name, and the script stops at this line.
+// JohnnyGuitarNVSE 528, kNVSE 46). Otherwise a message box says so, once per plugin name, and the script stops at this line.
 void fme_message_box(const char *text);
 static int c_pluginversion(const FMECall *c, double *r) {
     ARGS(3, 0);
@@ -2315,6 +2336,7 @@ static int c_pluginversion(const FMECall *c, double *r) {
             long have = !strcasecmp(name, "nvse")               ? 0x06040090
                         : !strcasecmp(name, "JIP LN NVSE")      ? 5730
                         : !strcasecmp(name, "JohnnyGuitarNVSE") ? 528
+                        : !strcasecmp(name, "kNVSE")            ? 46
                                                                 : -1;
             if (have < 0)
                 snprintf(
@@ -3267,6 +3289,29 @@ static int c_createformlist(const FMECall *c, double *r) {
     }
     DONE;
 }
+// kNVSE's SetAnimTextKeys "path" [times] [values] [first person]: its arguments are NVSE expressions; the keys are
+// put on the sequence in fme_knvse.c
+int fme_knvse_set_text_keys(uint32_t ref, const char *path, int n, const float *t, const char *const *s, int pov);
+int fme_knvse_setanimtextkeys(const FMECall *c, double *r) {
+    ARGS(4, 0);
+    Arr *ta = na >= 3 ? arr_of(&a[1]) : NULL, *va = na >= 3 ? arr_of(&a[2]) : NULL;
+    if (!ta || !va || a[0].t != T_STR || ta->n != va->n || ta->n > 4096) {
+        if (ta && va && ta->n != va->n) fx->log("SetAnimTextKeys: text key times and values arrays must be the same size");
+        DONE;
+    }
+    int n = (int)ta->n;
+    float *t = calloc((size_t)n + 1, sizeof *t);
+    const char **sv = calloc((size_t)n + 1, sizeof *sv);
+    for (int i = 0; i < n; i++) {
+        t[i] = ta->el[i].v.type == V_NUM ? (float)ta->el[i].v.n : 0.0f;
+        sv[i] = va->el[i].v.type == V_STR && va->el[i].v.s ? va->el[i].v.s : "";
+    }
+    int pov = na >= 4 && a[3].t == T_NUM ? (int)a[3].n : -1;
+    *r = fme_knvse_set_text_keys(c->this_obj, a[0].s, n, t, sv, pov);
+    free(t);
+    free(sv);
+    DONE;
+}
 static int c_sv_trim(const FMECall *c, double *r) {   // sv_Trim stringVar: spaces taken off both ends, in place
     ARGS(1, 1);
     if (na && a[0].t == T_VAR && a[0].vt == 2) {
@@ -3827,6 +3872,53 @@ static int c_dispatcheventalt(const FMECall *c, double *r) {
     dispatch(name, c->this_obj, args, na - 1);
     *r = 1;
     DONE;
+}
+// an event a native plugin sends (kNVSE's, fme_knvse.c): its handlers called with the arguments and the reference
+static int event_has_handlers(const char *name);
+void fme_plugin_event(const char *name, uint32_t this_obj, const Val *args, int n) {
+    char key[64];
+    snprintf(key, sizeof key, "%s", name);
+    for (char *d = key; *d; d++)
+        *d = (char)tolower((unsigned char)*d);
+    if (!event_has_handlers(key)) return;
+    dispatch(key, this_obj, args, n);
+}
+// the same, where the handlers' results matter: each result that was set (a number: kind 1, a string: kind 2) goes to
+// `take`, and the next handler runs only while it returns 1 (NVSE's DispatchEventAlt with a result callback)
+int fme_plugin_event_result(const char *name, uint32_t this_obj, const Val *args, int nargs,
+                            int (*take)(void *ctx, int kind, double num, const char *str), void *ctx) {
+    char key[64];
+    snprintf(key, sizeof key, "%s", name);
+    for (char *d = key; *d; d++)
+        *d = (char)tolower((unsigned char)*d);
+    if (!event_has_handlers(key)) return 0;
+    int order[256], n = handlers_for(key, order, 256), ran = 0;
+    uint32_t this_id = this_obj ? FORM_ID(this_obj) : 0;
+    handling++;
+    for (int k = 0; k < n; k++) {
+        const Handler *h = &handlers[order[k]];
+        if (h->removed) continue;
+        if (h->first && (nargs < 1 || args[0].type != V_FORM || !form_matches(args[0].form, h->first, 0))) continue;
+        if (h->second && (nargs < 2 || args[1].type != V_FORM || !form_matches(args[1].form, h->second, 0))) continue;
+        if (!filters_match(h, this_id, args, nargs)) continue;
+        EV ev[15];
+        for (int i = 0; i < nargs; i++)
+            ev[i] = ev_of_val(&args[i]);
+        if (event_depth < 32) event_stack[event_depth] = key;
+        event_depth++;
+        call_had_result = 0;
+        EV res = call_script(h->handler, ev, nargs, this_obj, 0);
+        event_depth--;
+        ran++;
+        int go = 1;
+        if (call_had_result && res.t == T_NUM) go = take(ctx, 1, res.n, NULL);
+        else if (call_had_result && res.t == T_STR) go = take(ctx, 2, 0, res.s);
+        ev_free(&res);
+        if (!go) break;
+    }
+    handling--;
+    handlers_changed();
+    return ran;
 }
 // what a script hears of the event it is handling (GetCurrentEventName, fme_nvse_strings.c)
 const char *fme_current_event(void) {

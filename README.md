@@ -8,13 +8,32 @@ Mac port. This project provides those script commands as native code, so that pl
 extender load as they are. Mods are never modified.
 
 - **Work in progress.** Not every command exists yet.
-- **It is not xNVSE, JIP LN NVSE or JohnnyGuitar NVSE**, and contains none of their files. Get those, and every
+- **It is not xNVSE, JIP LN NVSE, JohnnyGuitar NVSE or kNVSE**, and contains none of their files. Get those, and every
   mod, from their authors' own download pages.
 - **It does nothing on its own.** It is built into the port, which needs your own copy of the game.
 
 ## What it covers
 
 - Script commands of xNVSE, JIP LN NVSE and JohnnyGuitar NVSE, written again as native code.
+- kNVSE's animation overrides and commands (`fme_knvse.c`): KF files under `Data\Meshes\AnimGroupOverride`
+  (plugin, form ID and conditional `_male` / `_female` / `_1stperson` / `_mod1`..`_mod3` folders), its JSON files
+  (`folder`, `mod`, `form`, `condition`, `pollCondition`, `priority`, `matchBaseAnimGroup`),
+  `kNVSE_overrides.json`, random, `_order_` and up/down variants, the `Script:`, `scriptLine:` and `SoundPath:` text
+  keys, the `kNVSE:` movement events, its `kNVSE:InterceptPlayAnimGroup` / `kNVSE:InterceptStopSequence` / `kNVSE:OnActorUpdate` events (a handler's `SetFunctionValue` swaps the group or keeps a sequence; for actors updated on worker threads `OnActorUpdate` comes a little later, on the game's thread), `kNVSE.ini` settings, and its 60 script commands under its own opcodes, so
+  mods that check for kNVSE find it (version 46). Seventeen of its engine fixes, each on while its setting is:
+  `bFixIdleStrafing`, `bFixBlendAnimMultipliers`, `bFixLoopingReloads`, `bFixReloadStartAllowReloadTweak`,
+  `bFixAimUpDownVariants`, `bFixWrongAnimName`, `bFixShortGaitBlend`, `bFixModReloadAnims`,
+  `bFixBlendSamePriority`, `bFixEndKeyTimeShorterThanStopTime`, `bFixRootMotionAfterMovement`,
+  `bFixAccumRootBlend`, `bFixGaitSwitch`, `bFixMovementMorphKeys`, `bFixNPCLoopingReloads`, and for the player `bFixWeaponStance` and `bFixAttackISTransition`; and its
+  blend smoothing (`bBlendSmoothing`, `fBlendSmoothness`, the `noBlendSmoothing` / `noBlend` text keys) with
+  `bFixBlendFromPose`, `bFixSpineBlendBug`, `bFixOverlappingBlends` and `bMovementTransitions` (the player's walk and
+  run `_start` / `_stop` clips, in the third person view; not NPCs' path arrivals) and `bAimTransitions` (the player's
+  `aimis_start` / `aimis_stop` clips), `bFixWeaponParentSwitch` and `bEaseWeaponHolster`; and the `respectEndKey` /
+  `respectTextKeys` text keys of first person KFs with `bFixWrongAKeyInRespectEndKeyAnim`, `bFixMissingPrnKey` and
+  `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE); and `bFixWeaponHandBlend` in part (in a blend where an animation holds the weapon with the left hand only, it is blended relative to the left hand or the body instead of the right hand; the `weaponSpace:` text keys), and `bKeepLeftHandOnWeapon` (two-bone IK keeps the left hand on a two-handed weapon during blends). Additive animations (`SetAnimAdditive`,
+  `IsAnimAdditive`, `SetAnimAdditiveInterpsWeightMult`). Override KFs and JSON files may also be packed in BSA archives the game opens. Its log levels work as in kNVSE.ini (`iConsoleLogLevel`, `iErrorLogLevel`: 0 off, 1 `kNVSE.log` in the game's folder, 2 that and the console; `bWeaponHandBlendDebugLog` logs which hand holds the weapon in each animation). Its exports for other plugins (`PluginOverrideFormAnimation`, `CopyAnimationsToForm`, `ClearFormAnimations`) are C functions in `fme_knvse.h`, for the plugins reimplemented here: native plugin DLLs don't run. `SetAnimTextKeys` (NVSE array arguments), the bone
+  priority commands (`GetAnimInterpPriority`, `SetAnimInterpPriority`, `CopyAnimPriorities`) and its idle and weapon commands (`ForcePlayIdle`, `ForceStopIdle`, `CreateIdleAnimForm`, `EjectWeapon`,
+  `ForceFireWeapon`, `CanFireWeapon`, `EraseCurrentAnimAction`) work.
 - NVSE's script language: expressions (`let`, arrays, strings, `ForEach`), user-defined functions and lambdas, with
   its own compiler (`fme_compile.c`, `fme_script.c`).
 - A co-save next to each save game (`<save>.fme`) for strings, arrays and saved variables.
@@ -43,6 +62,7 @@ This repository is a submodule of the port and is built by the port's Makefile t
 | `FME=0` | Turn the extension off |
 | `FME_AUTORUN="step;step"`, `FME_AUTORUN_FILE=file` | Steps run once the game is loaded: `@wait N`, `@t <console line>`, `@script <file>`, `@compare <plugin.esp>`, `@shot`, `@keydown` / `@keyup`, or a plain console line |
 | `FME_SHOW_COMPILE`, `FME_SHOW_TRANSLATION`, `FME_ECHO_LOG`, `FME_TRACE_SCRIPT` | Compiler and script tracing |
+| `FME_TRACE_KNVSE` | Log which animation each actor gets and how kNVSE's KF files attach |
 
 ## Layout
 
@@ -51,6 +71,7 @@ This repository is a submodule of the port and is built by the port's Makefile t
 | `fme.h`, `fme.c`, `fme_host.h` | The plugin API, the core, and what the host port calls |
 | `fme_nvse*.c`, `fme_expr.c`, `fme_compile.c`, `fme_script.c` | NVSE's commands, expressions and compiler |
 | `fme_jip.c` | JIP LN NVSE and JohnnyGuitar NVSE commands |
+| `fme_knvse.c` | kNVSE's animation overrides, commands and events |
 | `fme_cosave.c`, `fme_compat.c` | The co-save; which extender commands a mod uses |
 | `nvse_cmds.inc`, `plugin_names.txt`, `nvse_table.py`, `tools/` | Command names, opcodes and parameter types, and the tools that list them |
 | `hooks.txt`, `cmdtable_patch.txt`, `cmdtable_patch.py`, `fme.mk` | Hooks into the translated game, the bigger script command table, the build fragment |
