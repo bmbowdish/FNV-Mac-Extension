@@ -20,7 +20,9 @@
 // bFixOverlappingBlends, bMovementTransitions (the player's _start / _stop clips, in the third person view) and
 // bAimTransitions (the player's aim-in-the-sights _start / _stop clips), bFixWeaponParentSwitch and
 // bEaseWeaponHolster; and the respectEndKey / respectTextKeys text keys with bFixWrongAKeyInRespectEndKeyAnim,
-// bFixMissingPrnKey and bFixWrongPrnKey; and bJamAfterShot (off by default). Also its commands (idle, weapon,
+// bFixMissingPrnKey and bFixWrongPrnKey; and bJamAfterShot (off by default); and bFixWeaponHandBlend, reduced (the
+// weapon blended relative to the hand the animations agree on, with the weaponSpace text keys; not its left-arm IK,
+// bKeepLeftHandOnWeapon, nor its fix for sparse keys). Also its commands (idle, weapon,
 // priority, SetAnimTextKeys), additive animations, and override KFs packed in the game's open BSA archives. The other
 // fixes are not written: their settings exist (GetkNVSESetting answers with kNVSE's defaults) but change nothing yet.
 //
@@ -5214,6 +5216,343 @@ static int has_detach_item(uint32_t b) {
     }
     return 0;
 }
+// ---- bFixWeaponHandBlend (with blend smoothing): the Weapon node is a child of the right hand, so a blend of two
+// animations mixes where each puts it relative to that hand. An animation that holds the weapon with the left hand
+// counter-animates the Weapon track against the right hand; mixed with one that doesn't, the weapon floats off both
+// hands. Here each animation is looked at once (sampled over its keys): does it keep the weapon still relative to the
+// right hand, to the left hand? The "weaponSpace: right|left|body|auto|off" text keys say it instead, from their time
+// on. When every animation in a blend of the Weapon node keeps it on the right hand, or none holds it with the left
+// hand only, nothing changes. Otherwise the weapon is blended relative to the left hand if they all keep it there,
+// else relative to the hands' closest common ancestor (the body), and put back under the right hand from where this pass has put the arms (the arms blend before
+// the Weapon node in the same pass). An "off" animation's share is blended as the game does. The change is applied as
+// the difference between that blend and the game's, so blend smoothing's weights stay in it.
+#define WHB_CHAIN 8
+#define WHB_SAMPLES 16
+typedef struct {
+    float q[4], t[3], s;   // rotation w x y z, translation, scale
+} Xf;
+static int interp_value(uint32_t interp, float t, uint32_t target, float *T, float *R, float *S);
+static void qrot(const float *q, const float *v, float *o) {
+    float u[4] = {0, v[0], v[1], v[2]}, c[4] = {q[0], -q[1], -q[2], -q[3]}, a[4], b[4];
+    qmul(q, u, a);
+    qmul(a, c, b);
+    o[0] = b[1], o[1] = b[2], o[2] = b[3];
+}
+static Xf xmul(const Xf *a, const Xf *b) {
+    Xf r;
+    float v[3];
+    qmul(a->q, b->q, r.q);
+    qnorm(r.q);
+    qrot(a->q, b->t, v);
+    for (int i = 0; i < 3; i++)
+        r.t[i] = a->t[i] + a->s * v[i];
+    r.s = a->s * b->s;
+    return r;
+}
+static Xf xinv(const Xf *a) {
+    Xf r;
+    float v[3];
+    r.q[0] = a->q[0], r.q[1] = -a->q[1], r.q[2] = -a->q[2], r.q[3] = -a->q[3];
+    r.s = a->s != 0 ? 1 / a->s : 1;
+    qrot(r.q, a->t, v);
+    for (int i = 0; i < 3; i++)
+        r.t[i] = -r.s * v[i];
+    return r;
+}
+static Xf node_local(uint32_t node) {   // NiAVObject local: rotate +0x34, translate +0x58, scale +0x64
+    Xf x;
+    float m[3][3];
+    for (int r = 0; r < 3; r++)
+        for (int c = 0; c < 3; c++)
+            m[r][c] = rdsf(node + 0x34 + 4 * (3 * r + c));
+    m2q(m, x.q);
+    if (!(isfinite(x.q[0]) && isfinite(x.q[1]) && isfinite(x.q[2]) && isfinite(x.q[3]))) x.q[0] = 1, x.q[1] = x.q[2] = x.q[3] = 0;
+    qnorm(x.q);
+    for (int i = 0; i < 3; i++)
+        x.t[i] = rdsf(node + 0x58 + 4 * i);
+    x.s = rdsf(node + 0x64);
+    if (!(x.s > 0)) x.s = 1;
+    return x;
+}
+// the arms from below their common ancestor: right down to the Weapon node's parent, left down to the left hand
+typedef struct {
+    uint32_t weapon, parent;
+    int ok, nr, nl;
+    uint32_t r[WHB_CHAIN], l[WHB_CHAIN];
+} HChains;
+static HChains hchains[32];
+static pthread_mutex_t whb_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t lhand_slot;   // a NiFixedString "Bip01 L Hand", kept
+static int chain_up(uint32_t from, uint32_t anc, uint32_t *out) {   // top first; 0 if anc isn't above within reach
+    uint32_t tmp[WHB_CHAIN];
+    int n = 0;
+    for (uint32_t q = from; q != anc; q = rds32(q + 0x18)) {
+        if (!q || n == WHB_CHAIN) return 0;
+        tmp[n++] = q;
+    }
+    for (int i = 0; i < n; i++)
+        out[i] = tmp[n - 1 - i];
+    return n;
+}
+static int hand_chains(uint32_t weapon, HChains *out) {
+    uint32_t parent = rds32(weapon + 0x18);
+    pthread_mutex_lock(&whb_lock);
+    HChains *h = NULL;
+    for (int i = 0; i < 32 && !h; i++)
+        if (hchains[i].weapon == weapon) h = &hchains[i];
+    if (!h || h->parent != parent) {
+        if (!h) {
+            static int next;
+            h = &hchains[next++ % 32];
+        }
+        *h = (HChains){.weapon = weapon, .parent = parent};
+        if (!lhand_slot) {
+            uint32_t s = gcalloc(1, 4);
+            fixed_string_set(s, "Bip01 L Hand");
+            lhand_slot = s;
+        }
+        if (parent && on_right_hand(weapon) && rds32(lhand_slot)) {
+            uint32_t a = rds32(parent + 0x18), lh = 0;
+            for (int d = 0; a && d < 12 && !lh; d++) {   // up to the skeleton's root, Bip01
+                uint32_t slot = lhand_slot, an = rds32(a + 8);
+                if ((lh = fx->call_this(rds32(rds32(a) + 0x9c), a, 1, &slot))) break;
+                if (an >= 0x10000 && !strcmp(gp(an), "Bip01")) break;
+                a = rds32(a + 0x18);
+            }
+            if (lh) {
+                h->nr = chain_up(parent, a, h->r);
+                h->nl = chain_up(lh, a, h->l);
+                h->ok = h->nr > 0 && h->nl > 0;
+            }
+        }
+    }
+    *out = *h;
+    pthread_mutex_unlock(&whb_lock);
+    return out->ok;
+}
+// a chain's transform below the ancestor: a sequence's keys at a time where it moves a bone, else the bone as it is
+static Xf chain_xf(const uint32_t *nodes, int n, uint32_t seq, float t) {
+    Xf x = {{1, 0, 0, 0}, {0, 0, 0}, 1};
+    for (int i = 0; i < n; i++) {
+        Xf l = node_local(nodes[i]);
+        uint32_t blk = seq ? seq_block_named(seq, rds32(nodes[i] + 8)) : 0;
+        float T[3], R[4], S;
+        if (blk && interp_value(rds32(blk), t, nodes[i], T, R, &S)) {
+            if (T[0] != -INFINITY) memcpy(l.t, T, sizeof T);
+            if (R[1] != -INFINITY) memcpy(l.q, R, sizeof R), qnorm(l.q);
+        }
+        x = xmul(&x, &l);
+    }
+    return x;
+}
+enum { WS_AUTO, WS_RIGHT, WS_LEFT, WS_BODY, WS_OFF };
+typedef struct {
+    uint32_t seq, interp;
+    uint8_t state, right, left, nkeys;   // state: 1 measured
+    float kt[8];
+    uint8_t km[8];
+} HSeq;
+#define NHSEQ 512
+static HSeq hseqs[NHSEQ];
+static float rot_angle(const float *a, const float *b) {
+    float d = fabsf(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+    return 2 * acosf(d > 1 ? 1 : d);
+}
+static HSeq hseq_get(uint32_t seq, uint32_t interp, uint32_t weapon, const HChains *hc) {
+    uint32_t k = seq ^ (interp * 0x9e3779b1u);
+    k ^= k >> 15, k *= 0x85ebca77u, k ^= k >> 13;
+    k %= NHSEQ;
+    HSeq h;
+    pthread_mutex_lock(&whb_lock);
+    for (int p = 0; p < 4; p++) {
+        h = hseqs[(k + p) % NHSEQ];
+        if (h.seq == seq && h.interp == interp && h.state) {
+            pthread_mutex_unlock(&whb_lock);
+            return h;
+        }
+    }
+    pthread_mutex_unlock(&whb_lock);
+    h = (HSeq){.seq = seq, .interp = interp, .state = 1, .right = 1};
+    uint32_t arr;
+    int n = kf_keys(seq, &arr);
+    for (int i = 0; i < n && h.nkeys < 8; i++) {
+        const char *s = gp(rds32(arr + 8 * i + 4));
+        for (const char *l = s; l && *l; l += strcspn(l, "\r\n"), l += strspn(l, "\r\n")) {
+            if (strncasecmp(l, "weaponSpace:", 12)) continue;
+            const char *v = l + 12;
+            v += strspn(v, " \t");
+            int m = !strncasecmp(v, "right", 5) ? WS_RIGHT : !strncasecmp(v, "left", 4) ? WS_LEFT : !strncasecmp(v, "body", 4) ? WS_BODY
+                  : !strncasecmp(v, "off", 3) ? WS_OFF : WS_AUTO;
+            h.kt[h.nkeys] = rdsf(arr + 8 * i), h.km[h.nkeys++] = (uint8_t)m;
+            break;
+        }
+    }
+    // how far the weapon moves relative to each hand over the keys
+    float begin = rdsf(seq + 0x2c), end = rdsf(seq + 0x30);
+    if (!(end > begin)) end = begin;
+    Xf r0, l0;
+    float dr = 0, dl = 0, ar = 0, al = 0, reach = 0;
+    int got = 0;
+    for (int i = 0; i < WHB_SAMPLES; i++) {
+        float t = begin + (end - begin) * (float)i / (WHB_SAMPLES - 1);
+        Xf w;
+        float S;
+        if (!interp_value(interp, t, weapon, w.t, w.q, &S) || w.t[0] == -INFINITY || w.q[1] == -INFINITY) continue;
+        qnorm(w.q);
+        w.s = 1;
+        Xf rc = chain_xf(hc->r, hc->nr, seq, t), lc = chain_xf(hc->l, hc->nl, seq, t), body = xmul(&rc, &w), li = xinv(&lc),
+           rel = xmul(&li, &body);
+        if (!got++) r0 = w, l0 = rel;
+        float d1 = 0, d2 = 0;
+        for (int a = 0; a < 3; a++)
+            d1 += (w.t[a] - r0.t[a]) * (w.t[a] - r0.t[a]), d2 += (rel.t[a] - l0.t[a]) * (rel.t[a] - l0.t[a]);
+        dr = fmaxf(dr, sqrtf(d1)), dl = fmaxf(dl, sqrtf(d2));
+        ar = fmaxf(ar, rot_angle(w.q, r0.q)), al = fmaxf(al, rot_angle(rel.q, l0.q));
+        reach = fmaxf(reach, sqrtf(rel.t[0] * rel.t[0] + rel.t[1] * rel.t[1] + rel.t[2] * rel.t[2]));
+    }
+    if (got) {
+        h.right = dr < 1.5f && ar < 0.1f;
+        h.left = dl < 3.0f && al < 0.2f && reach < 60;
+    }
+    static int tr;
+    if (tr++ < 40)
+        fix_trace("WeaponHandBlend", "%s (%08X %08X): weapon moves %.1f / %.2f rad on the right hand, %.1f / %.2f on the left (%.0f away)%s%s", SEQ_NAME(seq), seq, interp,
+                  dr, ar, dl, al, reach, h.right ? ", right" : "", h.left ? ", left" : "");
+    pthread_mutex_lock(&whb_lock);
+    static uint8_t turn;
+    int at = -1;
+    for (int p = 0; p < 4 && at < 0; p++)
+        if (!hseqs[(k + p) % NHSEQ].state) at = (int)((k + p) % NHSEQ);
+    hseqs[at >= 0 ? at : (int)((k + turn++ % 4) % NHSEQ)] = h;
+    pthread_mutex_unlock(&whb_lock);
+    return h;
+}
+static int hseq_mode(const HSeq *h, float t) {
+    int m = WS_AUTO;
+    for (int i = 0; i < h->nkeys; i++)
+        if (h->kt[i] <= t + 1e-4f) m = h->km[i];
+    if (m == WS_AUTO) return h->right ? (h->left ? -3 : WS_RIGHT) : h->left ? WS_LEFT : WS_BODY;   // -3: both
+    return m;
+}
+static void qacc(float *acc, const float *q, float w) {   // a weighted quaternion sum, each in the first one's hemisphere
+    float d = acc[0] * q[0] + acc[1] * q[1] + acc[2] * q[2] + acc[3] * q[3], sg = d < 0 ? -1.0f : 1.0f;
+    for (int i = 0; i < 4; i++)
+        acc[i] += sg * w * q[i];
+}
+// after the Weapon node's blend: -1, or 1 when the value was written
+static int whb_post(uint32_t b, uint32_t target, uint32_t value, float time) {
+    if (!value || !FIX_ON("bFixWeaponHandBlend") || !blend_on()) return -1;
+    unsigned size = BL_SIZE(b);
+    if (BL_COUNT(b) < 2 || size > 64) return -1;
+    float VT[3], VR[4];
+    for (int i = 0; i < 3; i++)
+        VT[i] = rdsf(value + 4 * i);
+    for (int i = 0; i < 4; i++)
+        VR[i] = rdsf(value + 0xc + 4 * i);
+    if (VT[0] == -INFINITY || VR[1] == -INFINITY) return -1;
+    HChains hc;
+    if (!hand_chains(target, &hc)) return -1;
+    int mc = rds8(b + 0xc) & 1, n = 0, all_right = 1, all_left = 1, handoff = 0, eq, uneq, hol;
+    wps_groups(&eq, &uneq, &hol);
+    struct {
+        uint32_t it, seq;
+        float t, w;
+        int mode;
+    } a[16];
+    for (unsigned i = 0; i < size && n < 16; i++) {
+        uint32_t it = BL_ITEM(b, i), interp = rds32(it);
+        float w = rdsf(it + 8);
+        if (!interp || !(w > 0)) continue;
+        uint32_t seq = seq_map_get(interp), blk = seq ? seq_block_named(seq, rds32(target + 8)) : 0;
+        if (!blk || rds32(blk) != interp) return -1;   // not a sequence known to own this item: nothing is called through it
+        float t = mc ? rdsf(it + 0x14) : time;
+        unsigned g = SEQ_GROUP(seq);
+        int m, h_forced = 0;
+        if (g != 0xffff && ((int)(g & 0xff) == eq || (int)(g & 0xff) == uneq)) {
+            m = WS_OFF;   // the weapon changes parent: bFixWeaponParentSwitch's
+        } else {
+            HSeq h = hseq_get(seq, interp, target, &hc);
+            m = hseq_mode(&h, t);
+            for (int q = 0; q < h.nkeys; q++)
+                if (h.kt[q] <= t + 1e-4f && h.km[q] != WS_AUTO) h_forced = 1;
+        }
+        if (m != WS_OFF) {
+            if (m != WS_RIGHT && m != -3) all_right = 0;
+            if (m != WS_LEFT && m != -3) all_left = 0;
+            if (m == WS_LEFT || m == WS_BODY && h_forced) handoff = 1;
+        }
+        a[n].it = it, a[n].seq = seq, a[n].t = t, a[n].w = w, a[n++].mode = m;
+    }
+    // the right hand's blend stands unless one of them holds it with the left hand only (or a text key says body)
+    if (n < 2 || all_right || !all_left && !handoff) return -1;
+    int left = all_left;
+    Xf rcur = chain_xf(hc.r, hc.nr, 0, 0), lcur = chain_xf(hc.l, hc.nl, 0, 0), space = left ? lcur : (Xf){{1, 0, 0, 0}, {0, 0, 0}, 1},
+       space_inv = xinv(&space);
+    float rt[3] = {0}, rq[4] = {0}, gt[3] = {0}, gq[4] = {0}, wsum = 0;
+    for (int i = 0; i < n; i++) {
+        Xf w;
+        float S;
+        if (!interp_value(rds32(a[i].it), a[i].t, target, w.t, w.q, &S) || w.t[0] == -INFINITY || w.q[1] == -INFINITY) return -1;
+        qnorm(w.q);
+        w.s = 1;
+        Xf body, rel;
+        if (a[i].mode == WS_OFF) {
+            body = xmul(&rcur, &w);
+        } else {
+            Xf rc = chain_xf(hc.r, hc.nr, a[i].seq, a[i].t);
+            body = xmul(&rc, &w);
+            if (left) {
+                Xf lc = chain_xf(hc.l, hc.nl, a[i].seq, a[i].t), li = xinv(&lc);
+                body = xmul(&li, &body);
+                rel = body;
+                goto have;
+            }
+        }
+        rel = xmul(&space_inv, &body);
+    have:
+        if (!wsum) memcpy(gq, w.q, sizeof gq), memcpy(rq, rel.q, sizeof rq);
+        else qacc(gq, w.q, a[i].w), qacc(rq, rel.q, a[i].w);
+        if (!wsum)
+            for (int k = 0; k < 4; k++)
+                gq[k] *= a[i].w, rq[k] *= a[i].w;
+        for (int k = 0; k < 3; k++)
+            gt[k] += a[i].w * w.t[k], rt[k] += a[i].w * rel.t[k];
+        wsum += a[i].w;
+    }
+    if (!(wsum > 0)) return -1;
+    Xf rel = {{rq[0], rq[1], rq[2], rq[3]}, {rt[0] / wsum, rt[1] / wsum, rt[2] / wsum}, 1}, game = {{gq[0], gq[1], gq[2], gq[3]}, {gt[0] / wsum, gt[1] / wsum, gt[2] / wsum}, 1};
+    qnorm(rel.q), qnorm(game.q);
+    Xf ri = xinv(&rcur), tmp = xmul(&space, &rel), want = xmul(&ri, &tmp);
+    // the game's value moved by what this blend changes from the plain one
+    float gi[4] = {game.q[0], -game.q[1], -game.q[2], -game.q[3]}, d[4], o[4], nt[3];
+    qmul(want.q, gi, d);
+    qnorm(VR);
+    qmul(d, VR, o);
+    qnorm(o);
+    float moved = 0;
+    for (int k = 0; k < 3; k++) {
+        float dt = want.t[k] - game.t[k];
+        moved += dt * dt;
+        nt[k] = VT[k] + dt;
+    }
+    int finite = isfinite(moved) && moved < 200 * 200;
+    for (int k = 0; k < 4; k++)
+        finite &= isfinite(o[k]);
+    if (!finite || fabsf(o[0] * o[0] + o[1] * o[1] + o[2] * o[2] + o[3] * o[3] - 1) > 1e-3f) {
+        static int bad;
+        if (bad++ < 5) fix_trace("WeaponHandBlend", "weapon %08X: no usable result (moved %f), left as it was", target, sqrtf(moved));
+        return -1;
+    }
+    for (int k = 0; k < 3; k++)
+        wrsf(value + 4 * k, nt[k]);
+    for (int k = 0; k < 4; k++)
+        wrsf(value + 0xc + 4 * k, o[k]);
+    static int tr;
+    if (tr++ < 10)
+        fix_trace("WeaponHandBlend", "weapon %08X: %d animations blended relative to the %s (moved %.2f, turned %.3f rad)", target, n,
+                  left ? "left hand" : "body", sqrtf(moved), rot_angle(want.q, game.q));
+    return 1;
+}
 // after the update (value: the NiQuatTransform result, translate +0, rotate w x y z +0xc): -1, or the result's validity
 int fme_knvse_wps_post(uint32_t b, uint32_t target, uint32_t value, float time) {
     if (wps_out.b == b && wps_out.n) {
@@ -5222,7 +5561,9 @@ int fme_knvse_wps_post(uint32_t b, uint32_t target, uint32_t value, float time) 
         wrs8(b + 0xc, rds8(b + 0xc) | 0x10);
     }
     wps_out.b = 0;
-    if (!value || !is_weapon_node(target) || !wps_on() || !FIX_ON("bEaseWeaponHolster")) return -1;
+    if (!value || !is_weapon_node(target)) return -1;
+    int hb = whb_post(b, target, value, time);
+    if (!wps_on() || !FIX_ON("bEaseWeaponHolster")) return hb;
     pthread_mutex_lock(&hol_lock);
     Holster *h = NULL;
     for (int i = 0; i < 32 && !h; i++)
@@ -5306,7 +5647,7 @@ int fme_knvse_wps_post(uint32_t b, uint32_t target, uint32_t value, float time) 
     if (from_last) ret = 1;
 out:
     pthread_mutex_unlock(&hol_lock);
-    return ret;
+    return ret >= 0 ? ret : hb;
 }
 
 // ---- respectEndKey / respectTextKeys (1st person KFs): the game times the player's actions (hits, reload rounds, the
