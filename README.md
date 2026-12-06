@@ -30,8 +30,8 @@ extender load as they are. Mods are never modified.
   run `_start` / `_stop` clips, in the third person view; not NPCs' path arrivals) and `bAimTransitions` (the player's
   `aimis_start` / `aimis_stop` clips), `bFixWeaponParentSwitch` and `bEaseWeaponHolster`; and the `respectEndKey` /
   `respectTextKeys` text keys of first person KFs with `bFixWrongAKeyInRespectEndKeyAnim`, `bFixMissingPrnKey` and
-  `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE); and `bFixWeaponHandBlend` in part (in a blend where an animation holds the weapon with the left hand only, it is blended relative to the left hand or the body instead of the right hand; the `weaponSpace:` text keys), without `bKeepLeftHandOnWeapon`'s arm IK. Additive animations (`SetAnimAdditive`,
-  `IsAnimAdditive`, `SetAnimAdditiveInterpsWeightMult`). Override KFs and JSON files may also be packed in BSA archives the game opens. Not done yet: its other engine fixes (`bKeepLeftHandOnWeapon` among them) and its exports for other plugins. `SetAnimTextKeys` (NVSE array arguments), the bone
+  `bFixWrongPrnKey`; and `bJamAfterShot` (off by default, as in kNVSE); and `bFixWeaponHandBlend` in part (in a blend where an animation holds the weapon with the left hand only, it is blended relative to the left hand or the body instead of the right hand; the `weaponSpace:` text keys), and `bKeepLeftHandOnWeapon` (two-bone IK keeps the left hand on a two-handed weapon during blends). Additive animations (`SetAnimAdditive`,
+  `IsAnimAdditive`, `SetAnimAdditiveInterpsWeightMult`). Override KFs and JSON files may also be packed in BSA archives the game opens. Not done yet: its other engine fixes and its exports for other plugins. `SetAnimTextKeys` (NVSE array arguments), the bone
   priority commands (`GetAnimInterpPriority`, `SetAnimInterpPriority`, `CopyAnimPriorities`) and its idle and weapon commands (`ForcePlayIdle`, `ForceStopIdle`, `CreateIdleAnimForm`, `EjectWeapon`,
   `ForceFireWeapon`, `CanFireWeapon`, `EraseCurrentAnimAction`) work.
 - NVSE's script language: expressions (`let`, arrays, strings, `ForEach`), user-defined functions and lambdas, with
