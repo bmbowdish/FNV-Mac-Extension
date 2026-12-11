@@ -121,16 +121,16 @@ static int c_getbit(const FMECall *c, double *r) {
 
 // ---- keyboard (DirectInput scan codes) ----
 // a key as NVSE's input commands ask for it: flags 1 (the default) what the game sees, including keys scripts hold or
-// tap and leaving out disabled ones; 2 the user's own; 4 only the scripts' (rt_dinput_key_state). The autorun's
+// tap and leaving out disabled ones; 2 the user's own; 4 only the scripts' (fnv_input_state). The autorun's
 // @keydown keys count as the user's.
-int rt_dinput_key_state(int key, int flags);
-int rt_dinput_key_disabled(int key);
+int fnv_input_state(int key, int flags);
+int fnv_input_disabled(int key);
 int fme_key_state(int k, int flags) {
     if (!flags) flags = 1;
-    if (rt_dinput_key_state(k, flags)) return 1;
+    if (fnv_input_state(k, flags)) return 1;
     if (k > 0 && k < 256 && fme_key_down(k)) {
         if (flags & 2) return 1;
-        if ((flags & 1) && (!rt_dinput_key_disabled(k) || (flags & 0x18))) return 1;
+        if ((flags & 1) && (!fnv_input_disabled(k) || (flags & 0x18))) return 1;
     }
     return 0;
 }
