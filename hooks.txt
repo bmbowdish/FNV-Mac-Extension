@@ -187,6 +187,8 @@ a3a62c { void fme_knvse_accum_calc_after(uint32_t); fme_knvse_accum_calc_after(R
 # kNVSE bBlendSmoothing: sequences leaving a bone's blend fade; the bone's normalized weights are smoothed
 a30562 { int fme_knvse_blend_detach(uint32_t, uint32_t); if (fme_knvse_blend_detach(R_ecx, R_eax)) goto L_a3056d; }
 a30948 { uint32_t e_ = c->esp; c->esp = R_esp; void fme_knvse_blend_attach(uint32_t, uint32_t, uint32_t); fme_knvse_blend_attach(R_ecx, R_eax, R_edi); c->esp = e_; }
+# NiControllerSequence::~NiControllerSequence (0xa35640, entry): its interpolators' sequence-map entries go with it
+a35640 { void fme_knvse_seq_destroy(uint32_t); fme_knvse_seq_destroy(R_ecx); }
 a41110 { void fme_knvse_blend_update(uint32_t); fme_knvse_blend_update(R_ecx); void fme_knvse_wps_pre(uint32_t, uint32_t); fme_knvse_wps_pre(R_ecx, rd32(R_esp + 8)); void fme_knvse_add_pre(uint32_t); fme_knvse_add_pre(R_ecx); }
 a4114c { void fme_knvse_blend_smooth(uint32_t, float); fme_knvse_blend_smooth(R_esi, rdsf(R_esp + 8)); }
 # kNVSE bFixBlendFromPose: sections cut off at once are recorded; the start that follows eases in instead of blending from a still pose

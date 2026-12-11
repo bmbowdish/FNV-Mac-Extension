@@ -98,8 +98,14 @@ enum { NGROUPS = 245, GI_SIZE = 0x24 };
 // last scaled time +0x3c, state +0x44, offset +0x48, dest frame +0x54; BSAnimGroupSequence: TESAnimGroup* +0x74 (in this exe)
 // (its group id at +0x10)
 #define SEQ_NAME(s) ((const char *)gp(rds32((s) + 8)))
+// NiControllerSequence is 0x74 bytes: +0x74 is read only from a BSAnimGroupSequence (by its vtable), else it would be
+// the next heap block's first word
+#define BS_ANIM_GROUP_SEQ_VTBL 0x0101de3cu
+static inline uint32_t seq_anim_group(uint32_t s) {   // its TESAnimGroup, 0 for a plain sequence
+    return s >= 0x10000 && rds32(s) == BS_ANIM_GROUP_SEQ_VTBL ? rds32(s + 0x74) : 0;
+}
 static inline unsigned SEQ_GROUP(uint32_t s) {   // a BSAnimGroupSequence's group id; 0xffff for a plain sequence
-    uint32_t g = s ? rds32(s + 0x74) : 0;
+    uint32_t g = seq_anim_group(s);
     return g >= 0x10000 && g < 0xF0000000u ? rds16(g + 0x10) : 0xffffu;
 }
 #define KF_GROUP(kf) (rds32((kf) + 8) >= 0x10000 ? rds16(rds32((kf) + 8) + 0x10) : 0xffffu)   // KFModel's TESAnimGroup
@@ -3921,7 +3927,7 @@ static int nvariants;
 static pthread_mutex_t variant_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static float group_blend_in(uint32_t seq) {   // TESAnimGroup: blend +0x29, blend in +0x2a, in frames of 1/30 s
-    uint32_t g = seq ? rds32(seq + 0x74) : 0;
+    uint32_t g = seq_anim_group(seq);
     unsigned f = g >= 0x10000 ? (rds8(g + 0x2a) ? rds8(g + 0x2a) : rds8(g + 0x29)) : 0;
     return f ? f / 30.0f : rdsf(FNV_DEFAULT_BLEND + 4);
 }
@@ -4224,6 +4230,26 @@ static uint32_t seq_map_get(uint32_t interp) {
     }
     pthread_mutex_unlock(&seq_map_lock);
     return r;
+}
+// NiControllerSequence's destructor (0xa35640, entry; BSAnimGroupSequence's runs it too): its interpolators can outlive
+// it (one still fading in a blend holds a reference), so their entries go with it, or seq_map_get would give a freed
+// sequence whose +0x74 is whatever the memory holds now.
+void fme_knvse_seq_destroy(uint32_t seq) {
+    if (!seq) return;
+    pthread_mutex_lock(&seq_map_lock);
+    if (seq_map) {
+        uint32_t n = SEQ_NBLOCKS(seq), arr = rds32(seq + 0x14);
+        for (uint32_t i = 0; arr && i < n; i++) {
+            uint32_t interp = rds32(arr + 0x10u * i);
+            if (!interp) continue;
+            unsigned h = ((interp >> 3) * 0x9e3779b1u) >> 16;
+            for (unsigned k = 0; k < 8; k++) {
+                uint32_t *e = seq_map[(h + k) % NSEQMAP];
+                if (e[0] == interp && e[1] == seq) e[0] = e[1] = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&seq_map_lock);
 }
 // bFixOverlappingBlends (with blend smoothing): Gamebryo blends only a bone's two highest priorities, so when two
 // switches between animations overlap on a bone (the weapon section cross-fading while the body's does), the weights
@@ -6318,11 +6344,11 @@ static int jam_playing(uint32_t seq) {
     return st == 1 || st == 2 || st == 5;
 }
 static int jam_is_attack(uint32_t seq) {
-    uint32_t g = seq ? rds32(seq + 0x74) : 0;
+    uint32_t g = seq_anim_group(seq);
     return g && (fx->call_this(0x004937e0u, g, 0, NULL) & 0xff);   // TESAnimGroup::IsAttack
 }
 static int jam_is_loop(uint32_t seq) {
-    uint32_t g = seq ? rds32(seq + 0x74) : 0;
+    uint32_t g = seq_anim_group(seq);
     unsigned id = g ? rds16(g + 0x10) & 0xff : 0;
     return id >= 0x4a && id <= 0x4f;   // AttackLoop .. AttackLoopISDown
 }
