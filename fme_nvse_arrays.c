@@ -17,7 +17,7 @@ const FMEInterface *fme_api(void);
 int nvse_param_count(uint16_t op);
 uint32_t fme_component(uint32_t form, const char *cls);
 int rt_dinput_key_down(int dik);
-int rt_dinput_key_disabled(int key);
+int fnv_input_disabled(int key);
 static const FMEInterface *fx;
 
 #define FORM_TYPE(f) rds8((f) + 4)
@@ -432,7 +432,7 @@ static int c_disabled_keys(const FMECall *c, double *r) {
     (void)c;
     uint32_t id = new_array(c, r);
     for (int k = 1; k < 264; k++)
-        if (rt_dinput_key_disabled(k)) push_num(id, k);
+        if (fnv_input_disabled(k)) push_num(id, k);
     return 1;
 }
 

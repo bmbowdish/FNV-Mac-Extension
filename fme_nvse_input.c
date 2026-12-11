@@ -14,8 +14,8 @@ const FMEInterface *fme_api(void);
 int nvse_param_count(uint16_t op);
 int rt_dinput_key_down(int dik);
 int fme_key_down(int dik);   // fme_jip.c: the keyboard, plus keys FME_AUTORUN holds
-void rt_dinput_key_control(int key, int what, int on);
-int rt_dinput_key_disabled(int key);
+void fnv_input_control(int key, int what, int on);
+int fnv_input_disabled(int key);
 extern uint8_t rt_keys[256];
 static const FMEInterface *fx;
 
@@ -186,27 +186,27 @@ static int key_down(int k) {
     return fme_key_state(k, 1);
 }
 static int c_tap(const FMECall *c, double *r) {
-    A(1) rt_dinput_key_control((int)num(&a[0]), 1, 1);
+    A(1) fnv_input_control((int)num(&a[0]), 1, 1);
     return 1;
 }
 static int c_hold(const FMECall *c, double *r) {
-    A(1) rt_dinput_key_control((int)num(&a[0]), 0, 1);
+    A(1) fnv_input_control((int)num(&a[0]), 0, 1);
     return 1;
 }
 static int c_release(const FMECall *c, double *r) {
-    A(1) rt_dinput_key_control((int)num(&a[0]), 0, 0);
+    A(1) fnv_input_control((int)num(&a[0]), 0, 0);
     return 1;
 }
 static int c_disable(const FMECall *c, double *r) {
-    A(1) rt_dinput_key_control((int)num(&a[0]), 2, 1);
+    A(1) fnv_input_control((int)num(&a[0]), 2, 1);
     return 1;
 }
 static int c_enable(const FMECall *c, double *r) {
-    A(1) rt_dinput_key_control((int)num(&a[0]), 2, 0);
+    A(1) fnv_input_control((int)num(&a[0]), 2, 0);
     return 1;
 }
 static int c_iskeydisabled(const FMECall *c, double *r) {
-    A(1) *r = rt_dinput_key_disabled((int)num(&a[0]));
+    A(1) *r = fnv_input_disabled((int)num(&a[0]));
     return 1;
 }
 static int c_nummouse(const FMECall *c, double *r) {
@@ -251,8 +251,8 @@ static int bind_of(int ctl, int device) {
 static uint8_t ctl_off[28];
 static void ctl_apply(int ctl) {
     int k = bind_of(ctl, 0), m = bind_of(ctl, 1);
-    if (k != 0xff) rt_dinput_key_control(k, 2, ctl_off[ctl]);
-    if (m < 8) rt_dinput_key_control(256 + m, 2, ctl_off[ctl]);
+    if (k != 0xff) fnv_input_control(k, 2, ctl_off[ctl]);
+    if (m < 8) fnv_input_control(256 + m, 2, ctl_off[ctl]);
 }
 static int c_getcontrol(const FMECall *c, double *r) {
     A(2) int k = bind_of((int)num(&a[0]), 0);
@@ -300,18 +300,18 @@ static int c_iscontroldisabled(const FMECall *c, double *r) {
 static int c_tapcontrol(const FMECall *c, double *r) {
     A(1) int ctl = (int)num(&a[0]), k = bind_of(ctl, 0), m = bind_of(ctl, 1);
     if (k != 0xff)
-        rt_dinput_key_control(k, 1, 1);
+        fnv_input_control(k, 1, 1);
     else if (m < 8)
-        rt_dinput_key_control(256 + m, 1, 1);
+        fnv_input_control(256 + m, 1, 1);
     return 1;
 }
 void fme_control_hold(int ctl, int on) {
     if (!fx) fx = fme_api();
     int k = bind_of(ctl, 0), m = bind_of(ctl, 1);
     if (k != 0xff)
-        rt_dinput_key_control(k, 0, on);
+        fnv_input_control(k, 0, on);
     else if (m < 8)
-        rt_dinput_key_control(256 + m, 0, on);
+        fnv_input_control(256 + m, 0, on);
 }
 static int c_holdcontrol(const FMECall *c, double *r) {
     A(1) fme_control_hold((int)num(&a[0]), 1);
