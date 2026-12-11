@@ -4403,8 +4403,9 @@ int fme_knvse_blend_detach(uint32_t b, uint32_t idx) {
 // The game's BlendValues divides the blended translation and scale by 1 minus the weight of the items that have none,
 // which is their weight only when the normalized weights add up to 1. Most animations have no scale: when the one item
 // with a scale (often the game's __TempBlendSequence__) is near 0, weights off 1 by a little give a scale far from 1,
-// and when it reaches 0 the bone keeps that scale (whole actors and heads shrunk or grown). Weights written here are
-// brought back to a sum of exactly 1.
+// and when it reaches 0 the bone keeps that scale (whole actors and heads shrunk or grown). The smoothing's clamps (a
+// smoothed weight below 0.001 is 0) leave its weights off 1, by up to 0.05 seen; weights written here are brought back
+// to a sum of exactly 1.
 static void norm_weights(uint32_t b, float *mirror[], int nm) {
     unsigned size = BL_SIZE(b);
     double sum = 0;
@@ -4533,6 +4534,8 @@ void fme_knvse_blend_smooth(uint32_t b, float time) {
         float *m[MAX_BITEMS];
         for (int i = 0; i < n; i++) m[i] = &now[i].smooth;
         norm_weights(b, m, n);
+        // the offsets that are kept are what was written: clamps don't leave a remainder for the frames after
+        for (int i = 0; i < n; i++) now[i].offset = now[i].smooth - now[i].calc;
     }
     r->n = n;
     memcpy(r->it, now, sizeof now[0] * (size_t)n);
