@@ -4400,6 +4400,25 @@ int fme_knvse_blend_detach(uint32_t b, uint32_t idx) {
     wrs8(b + 0xc, rds8(b + 0xc) | 4);   // weights to be computed again
     return 1;
 }
+// The game's BlendValues divides the blended translation and scale by 1 minus the weight of the items that have none,
+// which is their weight only when the normalized weights add up to 1. Most animations have no scale: when the one item
+// with a scale (often the game's __TempBlendSequence__) is near 0, weights off 1 by a little give a scale far from 1,
+// and when it reaches 0 the bone keeps that scale (whole actors and heads shrunk or grown). Weights written here are
+// brought back to a sum of exactly 1.
+static void norm_weights(uint32_t b, float *mirror[], int nm) {
+    unsigned size = BL_SIZE(b);
+    double sum = 0;
+    for (unsigned i = 0; i < size; i++) {
+        uint32_t it = BL_ITEM(b, i);
+        if (rds32(it)) sum += rdsf(it + 8);
+    }
+    if (!(sum > 0) || fabs(sum - 1) < 1e-6) return;
+    for (unsigned i = 0; i < size; i++) {
+        uint32_t it = BL_ITEM(b, i);
+        if (rds32(it)) wrsf(it + 8, (float)(rdsf(it + 8) / sum));
+    }
+    for (int k = 0; k < nm; k++) *mirror[k] = (float)(*mirror[k] / sum);
+}
 // NiBlendTransformInterpolator::Update, at its start (0xa41110): faded items leave; with nothing else left, they all do.
 // One item: the game uses it alone, at full weight. Several: the weights computed last time are put back, since the game
 // keeps its normalized weights when no weight changed, and those now hold the smoothed ones.
@@ -4442,6 +4461,7 @@ void fme_knvse_blend_update(uint32_t b) {
             for (int k = 0; interp && k < r->n; k++)
                 if (r->it[k].interp == interp && r->it[k].calc >= 0) wrsf(it + 8, r->it[k].calc);
         }
+    if (BL_COUNT(b) > 1) norm_weights(b, NULL, 0);
     pthread_mutex_unlock(lk);
 }
 // after ComputeNormalizedWeights (0xa4114c): the smoothing itself
@@ -4508,6 +4528,11 @@ void fme_knvse_blend_smooth(uint32_t b, float time) {
         if (sm < 0.001f) sm = 0;
         now[i].calc = calc, now[i].offset = o, now[i].smooth = sm;
         wrsf(at[i] + 8, sm);
+    }
+    {
+        float *m[MAX_BITEMS];
+        for (int i = 0; i < n; i++) m[i] = &now[i].smooth;
+        norm_weights(b, m, n);
     }
     r->n = n;
     memcpy(r->it, now, sizeof now[0] * (size_t)n);
