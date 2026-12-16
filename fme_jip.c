@@ -3180,7 +3180,7 @@ void fme_xstat_set(const char *name, int32_t val) {
 }
 static int c_initextramiscstat(const FMECall *c, double *r) {
     ARGS(1);
-    if (a[0].s && a[0].s[0] && xstat_find(a[0].s) < 0) fme_xstat_set(a[0].s, 0);
+    if (a[0].s[0] && xstat_find(a[0].s) < 0) fme_xstat_set(a[0].s, 0);
     *r = 1;
     return 1;
 }
@@ -3192,7 +3192,7 @@ static int c_getextramiscstat(const FMECall *c, double *r) {
 }
 static int c_modextramiscstat(const FMECall *c, double *r) {
     ARGS(2);
-    if (!a[0].s || !a[0].s[0]) return 1;
+    if (!a[0].s[0]) return 1;
     int i = xstat_find(a[0].s);
     int32_t cur = i >= 0 ? xstats[i].val : 0;
     int32_t nv = cur + (int32_t)a[1].u;
@@ -3276,7 +3276,7 @@ static int c_getavmod(const FMECall *c, double *r) {
 // GetFormFromMod modName hexID (JIP): resolves a form by plugin filename and hex local form ID
 static int c_getformfrommod(const FMECall *c, double *r) {
     ARGS(2);
-    if (!a[0].s || !a[1].s) return 1;
+    if (!a[0].s[0] || !a[1].s[0]) return 1;
     uint32_t dh = rds32(0x011c3f2cu), n = dh ? rds32(dh + 0x218) : 0;
     for (uint32_t i = 0; i < n && i < 255; i++) {
         uint32_t tf = rds32(dh + 0x21c + 4u * i);
