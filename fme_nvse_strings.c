@@ -547,8 +547,9 @@ static const struct {
     {"JIP NVSE Plugin", 57.3},
     {"JohnnyGuitarNVSE", 528},
     {"kNVSE", 46},
-    {"ShowOffNVSE Plugin", 180},
-    {"lStewieAl's Tweaks", 941},
+    {"ShowOffNVSE Plugin", 184},
+    {"MCM Extensions", 1},
+    {"lStewieAl's Tweaks", 960},
 };
 // Native substitutes have no Windows release number. Report presence (0)
 // only when the corresponding service is available. A versioned request
