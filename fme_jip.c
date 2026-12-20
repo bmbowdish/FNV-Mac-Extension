@@ -18,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <stdatomic.h>
 #include <math.h>
 #include <unistd.h>
 #include <dirent.h>
@@ -26,10 +27,13 @@
 
 const FMEInterface *fme_api(void);
 double fme_call_script(uint32_t id, const double *args, int n, uint32_t this_obj);   // fme_expr.c
+int fme_list_add_array(const FMECall *c, double *r);                                 // fme_expr.c
+void fnv_input_control(int key, int what, int on);
 int rt_dinput_key_down(int dik);
 uint32_t fme_str_new(const char *s, uint8_t mod);
 int fme_command_entry(uint16_t op, uint32_t *params, uint32_t *exec);
 static const FMEInterface *fx;
+#define FORM_TYPE(f) rds8((f) + 4)
 #define FORM_ID(f) rds32((f) + 0xc)
 static uint8_t mod_of(const FMECall *c) {
     return c->script ? (uint8_t)(FORM_ID(c->script) >> 24) : 0xff;
@@ -161,8 +165,13 @@ static int menu_mode(void) {
 }
 // once a frame, from the frame hook
 static void hud_cursor_frame(void);
+static void itr_frame(void);
 static void later_frame(void);
 static void events_dispatch(void);
+static void vnv_dispatch(void);
+static void vnv_tick(double dt, int menu);
+static void vnv_reset(void);
+static void vnv_critical(uint32_t actor, uint32_t hit);
 static void grads_frame(void);
 static unsigned ev_seen[5];
 static int nevh[3];   // defined with the events, further down
@@ -193,6 +202,7 @@ void fme_events_frame(void) {
         if (fx) {
             void fme_delayed_frame(double, int);
             fme_delayed_frame(d_, menu_mode());
+            vnv_tick(d_, menu_mode());
         }
     }
     {
@@ -202,9 +212,11 @@ void fme_events_frame(void) {
         fme_game_thread_set = 1;
     }
     if (!fx) return;
+    itr_frame();
     hud_cursor_frame();
     later_frame();
     events_dispatch();
+    vnv_dispatch();
     grads_frame();
     if (!nloops && !nkeys) return;
     static double spent;
@@ -265,12 +277,14 @@ void fme_events_frame(void) {
 
 // ---- INI settings: Data/Config/<file> ----
 typedef struct {
-    char file[128], sec[64], key[64], val[256];
+    char file[128], sec[64], key[64];
+    char *val;   // keyword lists can span thousands of characters
 } IniVal;
 static IniVal *ini;
 static int nini, cini;
-static char ini_loaded[32][128];
+static char ini_loaded[128][128];
 static int nloaded;
+static int stewie_overrides_loaded;
 static void ini_path(const char *file, char *out, size_t n) {
     snprintf(out, n, "%s/Data/Config/%s", rt_game_dir, file);
 }
@@ -288,17 +302,25 @@ static IniVal *ini_find(const char *file, const char *sec, const char *key, int 
     snprintf(v->file, sizeof v->file, "%s", file);
     snprintf(v->sec, sizeof v->sec, "%s", sec);
     snprintf(v->key, sizeof v->key, "%s", key);
+    v->val = calloc(256, 1);
     return v;
 }
-static void ini_load(const char *file) {
-    for (int i = 0; i < nloaded; i++)
-        if (!strcasecmp(ini_loaded[i], file)) return;
-    if (nloaded < 32) snprintf(ini_loaded[nloaded++], 128, "%s", file);
-    char p[1500], line[600], sec[64] = "";
-    ini_path(file, p, sizeof p);
-    FILE *f = fopen(p, "r");
+static void ini_resolve_path(const char *file, char *out, size_t n) {
+    char norm[128];
+    size_t i = 0;
+    for (; file[i] && i + 1 < sizeof norm; i++) norm[i] = file[i] == '\\' ? '/' : file[i];
+    norm[i] = 0;
+    if (!strncmp(norm, "../", 3) && !strstr(norm + 3, ".."))
+        snprintf(out, n, "%s/Data/%s", rt_game_dir, norm + 3);
+    else
+        ini_path(norm, out, n);
+}
+static void ini_load_file_into(const char *key_file, const char *disk_path) {
+    char *line = NULL, sec[64] = "";
+    size_t capacity = 0;
+    FILE *f = fopen(disk_path, "r");
     if (!f) return;
-    while (fgets(line, sizeof line, f)) {
+    while (getline(&line, &capacity, f) >= 0) {
         char *s = line;
         while (*s == ' ' || *s == '\t')
             s++;
@@ -324,22 +346,53 @@ static void ini_load(const char *file) {
         if (cm) *cm = 0;
         for (char *e = v + strlen(v) - 1; e >= v && (*e == ' ' || *e == '\t'); e--)
             *e = 0;
-        snprintf(ini_find(file, sec, k, 1)->val, 256, "%s", v);
+        IniVal *entry = ini_find(key_file, sec, k, 1);
+        size_t n = strlen(v) + 1;
+        if (n > 256) {
+            char *long_value = realloc(entry->val, n);
+            if (!long_value) continue;
+            entry->val = long_value;
+        }
+        memcpy(entry->val, v, n);
     }
+    free(line);
     fclose(f);
 }
-static void ini_save(const char *file) {
+static void ini_load(const char *file) {
+    for (int i = 0; i < nloaded; i++)
+        if (!strcasecmp(ini_loaded[i], file)) return;
+    if (nloaded < 128) snprintf(ini_loaded[nloaded++], 128, "%s", file);
     char p[1500];
-    ini_path(file, p, sizeof p);
+    ini_resolve_path(file, p, sizeof p);
+    ini_load_file_into(file, p);
+}
+static int ini_save(const char *file) {
+    char p[1500];
+    ini_resolve_path(file, p, sizeof p);
     FILE *f = fopen(p, "w");
     if (!f) {
-        char d[1400];
-        snprintf(d, sizeof d, "%s/Data/Config", rt_game_dir);
-        extern int mkdir(const char *, unsigned short);
-        mkdir(d, 0755);
-        f = fopen(p, "w");
+        char dir[1500];
+        snprintf(dir, sizeof dir, "%s", p);
+        char *slash = strrchr(dir, '/');
+        if (slash) {
+            *slash = 0;
+            size_t base = strlen(rt_game_dir);
+            while (base > 1 && rt_game_dir[base - 1] == '/') base--;
+            char *q = dir;
+            if (base && !strncmp(dir, rt_game_dir, base) && (dir[base] == 0 || dir[base] == '/'))
+                q = dir + base;
+            while ((q = strchr(q + 1, '/')) != NULL) {
+                *q = 0;
+                mkdir(dir, 0755);
+                *q = '/';
+            }
+            mkdir(dir, 0755);
+            f = fopen(p, "w");
+        } else {
+            f = fopen(p, "w");
+        }
     }
-    if (!f) return;
+    if (!f) return 0;
     char done[64][64];
     int nd = 0;
     for (int i = 0; i < nini; i++) {
@@ -356,6 +409,7 @@ static void ini_save(const char *file) {
         fprintf(f, "\n");
     }
     fclose(f);
+    return 1;
 }
 // "Section:Key" and the file (default: the calling plugin's name with .ini)
 static IniVal *ini_arg(const FMECall *c, const char *path, const FMEArg *file, int make, char *fname, size_t fn) {
@@ -488,7 +542,7 @@ static int c_setinistring(const FMECall *c, double *r) {
 }
 
 // ---- auxiliary variables: named values on a form, each a small array of numbers, forms or strings ----
-enum { AUX_NONE, AUX_FLOAT, AUX_REF, AUX_STR };
+enum { AUX_NONE, AUX_FLOAT, AUX_REF, AUX_STR = 4 };
 typedef struct {
     int type;
     double n;
@@ -751,7 +805,8 @@ static int c_renderupdate(const FMECall *c, double *r) {
 #define FNV_TILE_MENU 0x00a03c90u       // Tile::GetMenu (thiscall)
 #define FNV_MENU_TEMPLATE 0x00a1ddb0u   // Menu::RenderTemplate(parent, name, last) (thiscall): the new tile
 #define FNV_TILE_FADE 0x00a07c60u       // Tile::AddFadeControl(trait, start, end, seconds, type) (thiscall)
-#define FNV_STRING_SET 0x004037f0u      // BSString::Set(text, capacity) (thiscall); a tile's name is at +0x20
+#define FNV_STRING_SET 0x004037f0u
+#define FNV_BSSTRING_SET FNV_STRING_SET      // BSString::Set(text, capacity) (thiscall); a tile's name is at +0x20
 int fme_format(char *out, size_t n, const char *fmt, const FMEArg *args, int nargs);
 uint32_t fme_ui_tile(const char *path);   // fme_nvse_ui.c
 static uint32_t ui_tile(const char *path) {
@@ -892,10 +947,13 @@ static int c_injectxml(const FMECall *c, double *r) {   // InjectUIXML "tile pat
 }
 
 typedef struct {
-    char prefab[160], menu[64];
+    char prefab[160], menu[128], elem[64];
 } Prefab;
-static Prefab prefabs[128];
+static Prefab *prefabs;
+static int prefab_capacity;
 static int nprefabs = -1;
+// The hook must actually have run before advertising the menu service.
+int fme_ui_prefabs_active(void) { return nprefabs >= 0; }
 static int plugin_loaded(const char *name) {
     uint32_t dh = rds32(0x011c3f2cu), n = dh ? rds32(dh + 0x218) : 0;
     if (!n) return 1;   // asked before the plugins are loaded: taken as there
@@ -904,6 +962,102 @@ static int plugin_loaded(const char *name) {
         if (f && !strcasecmp((const char *)gp(f + 0x20), name)) return 1;
     }
     return 0;
+}
+static const char *uio_ws(const char *s) { while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++; return s; }
+static int uio_ieq_n(const char *a, const char *b, size_t n) { return strncasecmp(a, b, n) == 0; }
+static int uio_has_suffix_ci(const char *s, size_t n, const char *suf) {
+    size_t m = strlen(suf);
+    return n >= m && !strncasecmp(s + n - m, suf, m);
+}
+static int uio_atom_eval(const char *tok, size_t n) {
+    while (n && (tok[n - 1] == ' ' || tok[n - 1] == '\t' || tok[n - 1] == '\r' || tok[n - 1] == '\n')) n--;
+    while (n && (*tok == ' ' || *tok == '\t' || *tok == '\r' || *tok == '\n')) { tok++; n--; }
+    if (n == 0) return 0;
+    if ((n == 4 && uio_ieq_n(tok, "true", 4))) return 1;
+    if ((n == 5 && uio_ieq_n(tok, "false", 5))) return 0;
+    if (n == 4 && uio_ieq_n(tok, "vui+", 4)) return plugin_loaded("Vanilla UI Plus.esp");
+    if ((n == 4 && uio_ieq_n(tok, "darn", 4)) || (n == 6 && uio_ieq_n(tok, "darnui", 6)))
+        return plugin_loaded("DarNifiedUINV.esp") || plugin_loaded("DarNifiedUINV.esm");
+    if (tok[0] == '#') {
+        const char *rel = tok + 1;
+        size_t rn = n - 1;
+        while (rn && (*rel == ' ' || *rel == '\t')) { rel++; rn--; }
+        if (rn == 0) return 0;
+        char norm[512];
+        size_t j = 0;
+        for (size_t i = 0; i < rn && j + 1 < sizeof norm; i++) norm[j++] = rel[i] == '\\' ? '/' : rel[i];
+        norm[j] = 0;
+        char p[1500];
+        if (!strncmp(norm, "../../", 6)) {
+            if (strstr(norm + 6, "..")) return 0;
+            snprintf(p, sizeof p, "%s/Data/%s", rt_game_dir, norm + 6);
+        } else if (!strncmp(norm, "../", 3)) {
+            if (strstr(norm + 3, "..")) return 0;
+            snprintf(p, sizeof p, "%s/Data/Menus/%s", rt_game_dir, norm + 3);
+        } else {
+            if (strstr(norm, "..")) return 0;
+            snprintf(p, sizeof p, "%s/Data/Menus/Prefabs/%s", rt_game_dir, norm);
+        }
+        FILE *f = fopen(p, "rb");
+        if (f) { fclose(f); return 1; }
+        return 0;
+    }
+    if (uio_has_suffix_ci(tok, n, ".esp") || uio_has_suffix_ci(tok, n, ".esm")) {
+        char name[256];
+        size_t m = n < sizeof name - 1 ? n : sizeof name - 1;
+        memcpy(name, tok, m);
+        name[m] = 0;
+        return plugin_loaded(name);
+    }
+    return 0;
+}
+static int uio_parse_or(const char **pp);
+static int uio_parse_primary(const char **pp) {
+    const char *p = uio_ws(*pp);
+    if (*p == '!') { p++; int v = uio_parse_primary(&p); *pp = p; return !v; }
+    if (*p == '(') {
+        p++;
+        int v = uio_parse_or(&p);
+        p = uio_ws(p);
+        if (*p == ')') p++;
+        *pp = p;
+        return v;
+    }
+    const char *start = p;
+    while (*p && *p != '&' && *p != '|' && *p != ')' ) p++;
+    /* trim trailing spaces from token end */
+    const char *end = p;
+    *pp = p;
+    return uio_atom_eval(start, (size_t)(end - start));
+}
+static int uio_parse_and(const char **pp) {
+    int v = uio_parse_primary(pp);
+    for (;;) {
+        const char *p = uio_ws(*pp);
+        if (p[0] == '&' && p[1] == '&') { p += 2; *pp = p; int r = uio_parse_primary(pp); v = v && r; }
+        else break;
+    }
+    return v;
+}
+static int uio_parse_or(const char **pp) {
+    int v = uio_parse_and(pp);
+    for (;;) {
+        const char *p = uio_ws(*pp);
+        if (p[0] == '|' && p[1] == '|') { p += 2; *pp = p; int r = uio_parse_and(pp); v = v || r; }
+        else break;
+    }
+    return v;
+}
+static int uio_cond_eval(const char *expr) {
+    const char *p = expr ? expr : "";
+    return uio_parse_or(&p);
+}
+static char *uio_trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) e--;
+    *e = 0;
+    return s;
 }
 static void prefabs_read(void) {
     nprefabs = 0;
@@ -920,33 +1074,513 @@ static void prefabs_read(void) {
             FILE *f = fopen(p, "r");
             if (!f) continue;
             while (fgets(line, sizeof line, f)) {
-                line[strcspn(line, "\r\n")] = 0;
-                char *sep = strstr(line, "::");
-                if (!sep) continue;
-                if (!fgets(cond, sizeof cond, f)) cond[0] = 0;
-                cond[strcspn(cond, "\r\n")] = 0;
-                int ok = !strcasecmp(cond, "true") ||
-                         (strlen(cond) > 4 && cond[strlen(cond) - 4] == '.' && plugin_loaded(cond));
-                if (!ok || nprefabs >= 128) continue;
-                *sep = 0;
+                char *s = uio_trim(line);
+                if (!*s || *s == ';') continue;
+                char *sep1 = strstr(s, "::");
+                if (!sep1) continue;
+                *sep1 = 0;
+                char *pref = uio_trim(s);
+                char *target = sep1 + 2;
+                char *elem = "";
+                char *sep2 = strstr(target, "::");
+                if (sep2) { *sep2 = 0; elem = uio_trim(sep2 + 2); }
+                target = uio_trim(target);
+                cond[0] = 0;
+                while (fgets(cond, sizeof cond, f)) {
+                    char *c = uio_trim(cond);
+                    if (*c && *c != ';') { memmove(cond, c, strlen(c) + 1); break; }
+                    cond[0] = 0;
+                }
+                if (!cond[0]) continue;
+                if (!uio_cond_eval(cond)) continue;
+                if (nprefabs == prefab_capacity) {
+                    if (prefab_capacity >= 65536) {
+                        fx->log("menu extensions: too many prefab entries");
+                        fclose(f);
+                        closedir(d);
+                        return;
+                    }
+                    int cap = prefab_capacity ? prefab_capacity * 2 : 128;
+                    Prefab *more = realloc(prefabs, (size_t)cap * sizeof *prefabs);
+                    if (!more) {
+                        fx->log("menu extensions: could not allocate another %d entries", cap);
+                        fclose(f);
+                        closedir(d);
+                        return;
+                    }
+                    prefabs = more;
+                    prefab_capacity = cap;
+                }
                 Prefab *pf = &prefabs[nprefabs++];
-                for (char *q = line; *q; q++)
-                    if (*q == '\\') *q = '/';
-                snprintf(pf->prefab, sizeof pf->prefab, "%s", line);
-                snprintf(pf->menu, sizeof pf->menu, "%s", sep + 2);
+                memset(pf, 0, sizeof *pf);
+                for (char *q = pref; *q; q++) if (*q == '\\') *q = '/';
+                for (char *q = target; *q; q++) if (*q == '\\') *q = '/';
+                snprintf(pf->prefab, sizeof pf->prefab, "%s", pref);
+                snprintf(pf->menu, sizeof pf->menu, "%s", target);
+                snprintf(pf->elem, sizeof pf->elem, "%s", elem);
             }
             fclose(f);
         }
         if (d) closedir(d);
     }
+    // Built-in legacy UIO entry: The Mod Configuration Menu ships menus/prefabs/MCM/MCM.xml without a Data/uio/*.txt
+    // manifest and relies on UIO to inject it into StartMenu when another UI mod (e.g. Vanilla UI Plus) owns start_menu.xml.
+    if (plugin_loaded("The Mod Configuration Menu.esp")) {
+        int has_mcm = 0;
+        for (int i = 0; i < nprefabs; i++)
+            if (!strcasecmp(prefabs[i].menu, "StartMenu") && !strcasecmp(prefabs[i].prefab, "MCM/MCM.xml")) {
+                has_mcm = 1;
+                break;
+            }
+        if (!has_mcm) {
+            if (nprefabs == prefab_capacity) {
+                int cap = prefab_capacity ? prefab_capacity * 2 : 128;
+                Prefab *more = realloc(prefabs, (size_t)cap * sizeof *prefabs);
+                if (more) {
+                    prefabs = more;
+                    prefab_capacity = cap;
+                }
+            }
+            if (nprefabs < prefab_capacity) {
+                Prefab *pf = &prefabs[nprefabs++];
+                memset(pf, 0, sizeof *pf);
+                snprintf(pf->prefab, sizeof pf->prefab, "MCM/MCM.xml");
+                snprintf(pf->menu, sizeof pf->menu, "StartMenu");
+                pf->elem[0] = 0;
+            }
+        }
+    }
     if (nprefabs) fx->log("menu extensions: %d prefabs listed in Data/uio", nprefabs);
 }
+static const char *xml_skip_ws(const char *p) { while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++; return p; }
+static const char *xml_skip_comment_or_pi(const char *p, const char *end) {
+    if (p + 4 <= end && !memcmp(p, "<!--", 4)) {
+        const char *q = p + 4;
+        while (q + 3 <= end && memcmp(q, "-->", 3)) q++;
+        return q + 3 <= end ? q + 3 : end;
+    }
+    if (p + 2 <= end && !memcmp(p, "<?", 2)) {
+        const char *q = p + 2;
+        while (q + 2 <= end && memcmp(q, "?>", 2)) q++;
+        return q + 2 <= end ? q + 2 : end;
+    }
+    return NULL;
+}
+static int xml_is_name_char(int c) { return isalnum((unsigned char)c) || c == '_' || c == ':' || c == '-' || c == '.' || c == '+'; }
+static const char *xml_tag_name_end(const char *p, const char *end) {
+    const char *q = p;
+    while (q < end && xml_is_name_char(*q)) q++;
+    return q;
+}
+static const char *xml_tag_end(const char *p, const char *end) {
+    char quote = 0;
+    for (; p < end; p++) {
+        if (quote) {
+            if (*p == quote) quote = 0;
+        } else if (*p == '"' || *p == '\'') {
+            quote = *p;
+        } else if (*p == '>') {
+            return p;
+        }
+    }
+    return NULL;
+}
+static int xml_tag_self_closing(const char *tag, const char *gt) {
+    for (const char *p = gt - 1; p > tag; p--) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        return *p == '/';
+    }
+    return 0;
+}
+static int xml_attr_has_name_ci(const char *attrs, size_t attrs_len, const char *name, const char *want) {
+    const char *p = attrs, *end = attrs + attrs_len;
+    size_t want_len = strlen(want);
+    while (p < end) {
+        while (p < end && !xml_is_name_char(*p)) p++;
+        const char *ns = p;
+        while (p < end && xml_is_name_char(*p)) p++;
+        size_t nl = (size_t)(p - ns);
+        const char *q = xml_skip_ws(p);
+        if (q >= end || *q != '=') { p = q; continue; }
+        q = xml_skip_ws(q + 1);
+        if (q >= end || (*q != '"' && *q != '\'')) { p = q; continue; }
+        char quote = *q++;
+        const char *vs = q;
+        while (q < end && *q != quote) q++;
+        size_t vl = (size_t)(q - vs);
+        if (q < end) q++;
+        if (nl == strlen(name) && !strncasecmp(ns, name, nl) && vl == want_len && !strncasecmp(vs, want, vl)) return 1;
+        p = q;
+    }
+    return 0;
+}
+static int xml_get_attr_ci(const char *attrs, size_t attrs_len, const char *name, char *out, size_t outn) {
+    const char *p = attrs, *end = attrs + attrs_len;
+    while (p < end) {
+        while (p < end && !xml_is_name_char(*p)) p++;
+        const char *ns = p;
+        while (p < end && xml_is_name_char(*p)) p++;
+        size_t nl = (size_t)(p - ns);
+        const char *q = xml_skip_ws(p);
+        if (q >= end || *q != '=') { p = q; continue; }
+        q = xml_skip_ws(q + 1);
+        if (q >= end || (*q != '"' && *q != '\'')) { p = q; continue; }
+        char quote = *q++;
+        const char *vs = q;
+        while (q < end && *q != quote) q++;
+        size_t vl = (size_t)(q - vs);
+        if (q < end) q++;
+        if (nl == strlen(name) && !strncasecmp(ns, name, nl)) {
+            size_t m = vl < outn - 1 ? vl : outn - 1;
+            memcpy(out, vs, m); out[m] = 0;
+            return 1;
+        }
+        p = q;
+    }
+    return 0;
+}
+static const char *xml_find_matching_close(const char *xml, size_t len, size_t start_after_open, const char *tag, size_t tag_len) {
+    int depth = 1;
+    const char *p = xml + start_after_open, *end = xml + len;
+    while (p < end) {
+        if (*p != '<') { p++; continue; }
+        const char *skip = xml_skip_comment_or_pi(p, end);
+        if (skip) { p = skip; continue; }
+        if (p + 2 <= end && p[1] == '!') {
+            const char *gt = xml_tag_end(p + 2, end);
+            p = gt ? gt + 1 : end;
+            continue;
+        }
+        if (p + 2 <= end && p[1] == '/') {
+            const char *ns = p + 2;
+            const char *ne = xml_tag_name_end(ns, end);
+            const char *gt = xml_tag_end(ne, end);
+            if (!gt) return NULL;
+            if ((size_t)(ne - ns) == tag_len && !strncasecmp(ns, tag, tag_len)) {
+                depth--;
+                if (depth == 0) return p;
+            }
+            p = gt + 1;
+            continue;
+        }
+        const char *ns = p + 1;
+        if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+        const char *ne = xml_tag_name_end(ns, end);
+        const char *gt = xml_tag_end(ne, end);
+        if (!gt) return NULL;
+        if ((size_t)(ne - ns) == tag_len && !strncasecmp(ns, tag, tag_len) && !xml_tag_self_closing(p, gt)) depth++;
+        p = gt + 1;
+    }
+    return NULL;
+}
+static char *fme_xml_inject_into(const char *xml, size_t len, const char *elem, const char *payload, size_t payload_len, size_t *out_len) {
+    size_t pos = (size_t)-1;
+    const char *end = xml + len;
+    if (elem && elem[0]) {
+        const char *p = xml;
+        while (p < end) {
+            if (*p != '<') { p++; continue; }
+            const char *skip = xml_skip_comment_or_pi(p, end);
+            if (skip) { p = skip; continue; }
+            if (p + 2 <= end && p[1] == '!') {
+                const char *gt = xml_tag_end(p + 2, end);
+                p = gt ? gt + 1 : end;
+                continue;
+            }
+            if (p + 2 <= end && (p[1] == '/' || p[1] == '?')) { p++; continue; }
+            const char *ns = p + 1;
+            if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+            const char *ne = xml_tag_name_end(ns, end);
+            const char *gt = xml_tag_end(ne, end);
+            if (!gt) break;
+            if (!xml_tag_self_closing(p, gt) && xml_attr_has_name_ci(ne, (size_t)(gt - ne), "name", elem)) {
+                const char *close = xml_find_matching_close(xml, len, (size_t)(gt + 1 - xml), ns, (size_t)(ne - ns));
+                if (close) { pos = (size_t)(close - xml); break; }
+            }
+            p = gt + 1;
+        }
+        if (pos == (size_t)-1) return NULL;
+    } else {
+        const char *last_close = NULL, *p = xml;
+        while (p < end) {
+            if (*p != '<') { p++; continue; }
+            const char *skip = xml_skip_comment_or_pi(p, end);
+            if (skip) { p = skip; continue; }
+            if (p + 2 <= end && p[1] == '!') {
+                const char *gt = xml_tag_end(p + 2, end);
+                p = gt ? gt + 1 : end;
+                continue;
+            }
+            if (p + 2 <= end && p[1] == '/') {
+                const char *ns = p + 2, *ne = xml_tag_name_end(ns, end);
+                const char *gt = xml_tag_end(ne, end);
+                if ((size_t)(ne - ns) == 4 && !strncasecmp(ns, "menu", 4)) last_close = p;
+                p = gt ? gt + 1 : end;
+                continue;
+            }
+            if (p + 2 <= end && p[1] == '?') { p++; continue; }
+            const char *ns = p + 1;
+            if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+            const char *ne = xml_tag_name_end(ns, end);
+            const char *gt = xml_tag_end(ne, end);
+            if (!gt) break;
+            p = gt + 1;
+        }
+        if (last_close) pos = (size_t)(last_close - xml);
+        if (pos == (size_t)-1) {
+            p = xml;
+            while (p < end) {
+                if (*p != '<') { p++; continue; }
+                const char *skip = xml_skip_comment_or_pi(p, end);
+                if (skip) { p = skip; continue; }
+                if (p + 2 <= end && (p[1] == '/' || p[1] == '!' || p[1] == '?')) { p++; continue; }
+                const char *ns = p + 1;
+                if (ns >= end || !xml_is_name_char(*ns)) { p++; continue; }
+                const char *ne = xml_tag_name_end(ns, end);
+                const char *gt = xml_tag_end(ne, end);
+                if (!gt) break;
+                if (!xml_tag_self_closing(p, gt)) {
+                    char dummy[2];
+                    if (xml_get_attr_ci(ne, (size_t)(gt - ne), "name", dummy, sizeof dummy)) {
+                        const char *close = xml_find_matching_close(xml, len, (size_t)(gt + 1 - xml), ns, (size_t)(ne - ns));
+                        const char *close_gt = close ? xml_tag_end(close + 2, end) : NULL;
+                        if (close && close_gt) {
+                            const char *r = close_gt + 1;
+                            while (r < end) {
+                                r = xml_skip_ws(r);
+                                if (r >= end) break;
+                                const char *skip = xml_skip_comment_or_pi(r, end);
+                                if (skip) { r = skip; continue; }
+                                break;
+                            }
+                            if (r >= end) pos = (size_t)(close - xml);
+                        }
+                    }
+                }
+                break;
+            }
+            if (pos == (size_t)-1) pos = len;
+        }
+    }
+    int need_nl = (pos > 0 && xml[pos - 1] != '\n');
+    size_t extra = (size_t)need_nl + 1;
+    char *out = malloc(len + payload_len + extra + 1);
+    if (!out) return NULL;
+    memcpy(out, xml, pos);
+    size_t off = pos;
+    if (need_nl) out[off++] = '\n';
+    memcpy(out + off, payload, payload_len);
+    off += payload_len;
+    out[off++] = '\n';
+    memcpy(out + off, xml + pos, len - pos);
+    off += len - pos;
+    out[off] = 0;
+    if (out_len) *out_len = off;
+    return out;
+}
+#define FNV_MENU_GETXML 0x00a1c9b0u    // Menu::GetXML(name, 0) (cdecl): {length, text}
+#define FNV_XML_INCLUDES 0x00a02d40u   // Tile::InsertIncludedFiles(file) (cdecl)
+static char *fme_read_file_all(const char *path, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long fl = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fl < 0) { fclose(f); return NULL; }
+    char *buf = malloc((size_t)fl + 1);
+    if (!buf) { fclose(f); return NULL; }
+    size_t got = fread(buf, 1, (size_t)fl, f);
+    buf[got] = 0;
+    fclose(f);
+    if (out_len) *out_len = got;
+    return buf;
+}
+static char *fme_read_prefab_loose(const char *rel, size_t *out_len) {
+    char path[1700];
+    snprintf(path, sizeof path, "%s/Data/menus/prefabs/%s", rt_game_dir, rel);
+    char *buf = fme_read_file_all(path, out_len);
+    if (buf) return buf;
+    snprintf(path, sizeof path, "%s/Data/Menus/Prefabs/%s", rt_game_dir, rel);
+    return fme_read_file_all(path, out_len);
+}
+static char *fme_read_prefab_via_game(CPU *c, const char *rel, size_t *out_len) {
+    if (!c || !fx) return NULL;
+    char relmenu[256];
+    snprintf(relmenu, sizeof relmenu, "Data\\Menus\\Prefabs\\%s", rel);
+    for (char *q = relmenu; *q; q++) if (*q == '/') *q = '\\';
+    uint32_t gname = gstrdup(relmenu);
+    if (!gname) return NULL;
+    CPU saved = *c;
+    uint32_t pga[2] = {gname, 0}, pfile = fx->call(FNV_MENU_GETXML, 2, pga);
+    if (pfile) fx->call(FNV_XML_INCLUDES, 1, &pfile);
+    *c = saved;
+    uint32_t plen = pfile ? rds32(pfile) : 0, ptext = pfile ? rds32(pfile + 4) : 0;
+    char *buf = NULL;
+    if (plen && ptext) {
+        buf = malloc((size_t)plen + 1);
+        if (buf) {
+            memcpy(buf, gp(ptext), plen);
+            buf[plen] = 0;
+            if (out_len) *out_len = plen;
+        }
+    }
+    gfree(gname);
+    return buf;
+}
+static char *fme_xml_expand_at(CPU *c, const char *xml, size_t len, const char *self_target, int depth, size_t *out_len, int *applied) {
+    if (applied) *applied = 0;
+    if (depth > 8) return NULL;
+    int has_at = 0;
+    for (int i = 0; i < nprefabs; i++) if (prefabs[i].menu[0] == '@') { has_at = 1; break; }
+    if (!has_at) return NULL;
+    char *cur = malloc(len + 1);
+    if (!cur) return NULL;
+    memcpy(cur, xml, len);
+    cur[len] = 0;
+    size_t cur_len = len;
+    int changed = 0;
+
+    if (self_target && self_target[0]) {
+        for (int i = 0; i < nprefabs; i++) {
+            if (strcasecmp(prefabs[i].menu, self_target)) continue;
+            size_t got = 0;
+            char *raw = fme_read_prefab_loose(prefabs[i].prefab, &got);
+            if (!raw) continue;
+            char selfbuf[320];
+            snprintf(selfbuf, sizeof selfbuf, "@Prefabs/%s", prefabs[i].prefab);
+            int sub_applied = 0;
+            size_t exp_len = 0;
+            char *expanded = fme_xml_expand_at(c, raw, got, selfbuf, depth + 1, &exp_len, &sub_applied);
+            const char *src_buf = expanded ? expanded : raw;
+            size_t src_len = expanded ? exp_len : got;
+            size_t new_len = 0;
+            char *next = fme_xml_inject_into(cur, cur_len, prefabs[i].elem, src_buf, src_len, &new_len);
+            if (next) { free(cur); cur = next; cur_len = new_len; changed = 1; }
+            free(expanded);
+            free(raw);
+        }
+    }
+
+    /* Step B: expand <include ... src="..."/> */
+    size_t pos = 0;
+    while (pos < cur_len) {
+        if (cur[pos] != '<') { pos++; continue; }
+        const char *skip = xml_skip_comment_or_pi(cur + pos, cur + cur_len);
+        if (skip) { pos = (size_t)(skip - cur); continue; }
+        if (pos + 2 <= cur_len && cur[pos + 1] == '!') {
+            const char *gt = xml_tag_end(cur + pos + 2, cur + cur_len);
+            pos = gt ? (size_t)(gt - cur) + 1 : cur_len;
+            continue;
+        }
+        if (pos + 9 > cur_len || strncasecmp(cur + pos, "<include", 8) || xml_is_name_char((unsigned char)cur[pos + 8])) { pos++; continue; }
+        const char *gt = xml_tag_end(cur + pos + 8, cur + cur_len);
+        if (!gt) break;
+        char src[512];
+        if (!xml_get_attr_ci(cur + pos + 8, (size_t)(gt - (cur + pos + 8)), "src", src, sizeof src)) { pos = (size_t)(gt - cur) + 1; continue; }
+        for (char *q = src; *q; q++) if (*q == '\\') *q = '/';
+        char inc_target[600];
+        const char *rel = src;
+        if (!strncasecmp(src, "Prefabs/", 8)) { snprintf(inc_target, sizeof inc_target, "@%s", src); rel = src + 8; }
+        else { snprintf(inc_target, sizeof inc_target, "@Prefabs/%s", src); rel = src; }
+        size_t got = 0;
+        char *inc_buf = fme_read_prefab_loose(rel, &got);
+        if (!inc_buf) inc_buf = fme_read_prefab_via_game(c, rel, &got);
+        char *expanded = NULL;
+        size_t exp_len = 0;
+        int sub_applied = 0;
+        if (inc_buf) {
+            expanded = fme_xml_expand_at(c, inc_buf, got, inc_target, depth + 1, &exp_len, &sub_applied);
+        }
+        int do_replace = sub_applied || (self_target != NULL);
+        if (do_replace) {
+            const char *rep = NULL; size_t rep_len = 0;
+            if (expanded) { rep = expanded; rep_len = exp_len; }
+            else if (inc_buf) { rep = inc_buf; rep_len = got; }
+            if (rep) {
+                size_t before = pos;
+                size_t after = (size_t)(gt - cur) + 1;
+                size_t new_len = cur_len - (after - before) + rep_len;
+                char *next = malloc(new_len + 1);
+                if (next) {
+                    memcpy(next, cur, before);
+                    memcpy(next + before, rep, rep_len);
+                    memcpy(next + before + rep_len, cur + after, cur_len - after);
+                    next[new_len] = 0;
+                    free(cur);
+                    cur = next; cur_len = new_len;
+                    if (sub_applied) changed = 1;
+                    pos = before + rep_len;
+                    free(expanded);
+                    free(inc_buf);
+                    continue;
+                }
+            }
+        }
+        if (sub_applied) changed = 1;
+        free(expanded);
+        free(inc_buf);
+        pos = (size_t)(gt - cur) + 1;
+    }
+
+    if (!changed && depth == 0 && !self_target) { free(cur); return NULL; }
+    if (applied) *applied = changed;
+    if (out_len) *out_len = cur_len;
+    return cur;
+}
+
 // hooks.txt, Tile::ParseFile's entry (name, data, size; cdecl). When the game is about to read a menu's XML file, the
 // prefabs listed for that menu are put inside it, before its closing tag, as UIO's include lines would: the menu's
 // text is fetched the way the function would (Menu::GetXML, then the game's own includes), the prefab files are
 // added, and the function is handed the result as its in-memory data.
-#define FNV_MENU_GETXML 0x00a1c9b0u    // Menu::GetXML(name, 0) (cdecl): {length, text}
-#define FNV_XML_INCLUDES 0x00a02d40u   // Tile::InsertIncludedFiles(file) (cdecl)
+static char *fme_xml_expand_remaining_includes(CPU *c, char *xml, size_t *len_io) {
+    char *cur = xml;
+    size_t cur_len = *len_io;
+    size_t pos = 0;
+    int expansions = 0;
+    while (pos < cur_len) {
+        if (cur[pos] != '<') { pos++; continue; }
+        const char *skip = xml_skip_comment_or_pi(cur + pos, cur + cur_len);
+        if (skip) { pos = (size_t)(skip - cur); continue; }
+        if (pos + 2 <= cur_len && cur[pos + 1] == '!') {
+            const char *gt = xml_tag_end(cur + pos + 2, cur + cur_len);
+            pos = gt ? (size_t)(gt - cur) + 1 : cur_len;
+            continue;
+        }
+        if (pos + 9 > cur_len || strncasecmp(cur + pos, "<include", 8) || xml_is_name_char((unsigned char)cur[pos + 8])) { pos++; continue; }
+        const char *gt = xml_tag_end(cur + pos + 8, cur + cur_len);
+        if (!gt) break;
+        char src[512];
+        if (!xml_get_attr_ci(cur + pos + 8, (size_t)(gt - (cur + pos + 8)), "src", src, sizeof src)) { pos = (size_t)(gt - cur) + 1; continue; }
+        for (char *q = src; *q; q++) if (*q == '\\') *q = '/';
+        const char *rel = !strncasecmp(src, "Prefabs/", 8) ? src + 8 : src;
+        if (++expansions > 256) break;
+        size_t got = 0;
+        char *inc_buf = fme_read_prefab_loose(rel, &got);
+        if (!inc_buf) inc_buf = fme_read_prefab_via_game(c, rel, &got);
+        if (inc_buf) {
+            size_t before = pos;
+            size_t after = (size_t)(gt - cur) + 1;
+            size_t new_len = cur_len - (after - before) + got;
+            char *next = malloc(new_len + 1);
+            if (next) {
+                memcpy(next, cur, before);
+                memcpy(next + before, inc_buf, got);
+                memcpy(next + before + got, cur + after, cur_len - after);
+                next[new_len] = 0;
+                free(cur);
+                cur = next; cur_len = new_len;
+                pos = before;
+                free(inc_buf);
+                continue;
+            }
+            free(inc_buf);
+        }
+        pos = (size_t)(gt - cur) + 1;
+    }
+    *len_io = cur_len;
+    return cur;
+}
+
 void fme_menu_xml(CPU *c) {
     uint32_t name = rds32(c->esp + 4);
     if (!name || rds32(c->esp + 8)) return;
@@ -960,10 +1594,9 @@ void fme_menu_xml(CPU *c) {
     }   // the last menu's text: parsed by now
     CPU saved = *c;
     uint32_t ga[2] = {name, 0}, file = fx->call(FNV_MENU_GETXML, 2, ga);
-    if (file) fx->call(FNV_XML_INCLUDES, 1, &file);
-    *c = saved;
     uint32_t len = file ? rds32(file) : 0, text = file ? rds32(file + 4) : 0;
-    if (!len || !text) return;
+    if (!len || !text) { *c = saved; return; }
+    *c = saved;
     const char *t = gp(text);
     // which menu this is: <menu name="...">
     const char *m = NULL;
@@ -973,50 +1606,107 @@ void fme_menu_xml(CPU *c) {
             break;
         }
     const char *q = m ? memchr(m, '"', len - (size_t)(m - t)) : NULL;
-    if (!q) return;
+    if (!q) { *c = saved; return; }
     char menu[64];
     size_t ml = 0;
     for (q++; q < t + len && *q != '"' && ml < 63; q++)
         menu[ml++] = *q;
     menu[ml] = 0;
-    long close = -1;
-    for (long i = (long)len - 7; i >= 0; i--)
-        if (!strncasecmp(t + i, "</menu>", 7)) {
-            close = i;
-            break;
+
+    int has_at = 0;
+    for (int i = 0; i < nprefabs; i++) if (prefabs[i].menu[0] == '@') { has_at = 1; break; }
+
+    char *work = malloc((size_t)len + 1);
+    if (!work) { *c = saved; return; }
+    memcpy(work, t, len);
+    work[len] = 0;
+    size_t work_len = len;
+    int at_applied = 0;
+
+    if (has_at && strcasestr(work, "<include")) {
+        size_t exp_len = 0;
+        int applied = 0;
+        char *expanded = fme_xml_expand_at(c, work, work_len, NULL, 0, &exp_len, &applied);
+        if (expanded && applied) {
+            free(work);
+            work = expanded;
+            work_len = exp_len;
+            at_applied = 1;
+        } else {
+            free(expanded);
         }
-    if (close < 0) return;
-    char *add = NULL;
-    size_t al = 0;
+    }
+
+    if (at_applied) {
+        work = fme_xml_expand_remaining_includes(c, work, &work_len);
+        *c = saved;
+    } else {
+        if (file) fx->call(FNV_XML_INCLUDES, 1, &file);
+        *c = saved;
+        /* refresh from file after includes */
+        uint32_t len2 = file ? rds32(file) : 0, text2 = file ? rds32(file + 4) : 0;
+        if (len2 && text2) {
+            char *w2 = malloc((size_t)len2 + 1);
+            if (w2) { memcpy(w2, gp(text2), len2); w2[len2] = 0; free(work); work = w2; work_len = len2; }
+        }
+    }
+
     int n = 0;
     for (int i = 0; i < nprefabs; i++) {
         if (strcasecmp(prefabs[i].menu, menu)) continue;
-        char p[1700];
-        snprintf(p, sizeof p, "%s/Data/menus/prefabs/%s", rt_game_dir, prefabs[i].prefab);
-        FILE *f = fopen(p, "rb");
-        if (!f) {
+        // Skip built-in MCM/MCM.xml if the menu already defines <_MCM> (e.g. MCM's own start_menu.xml).
+        if (!strcasecmp(prefabs[i].prefab, "MCM/MCM.xml") && memmem(work, work_len, "<_MCM>", 6)) continue;
+        size_t got = 0;
+        char *raw = fme_read_prefab_loose(prefabs[i].prefab, &got);
+        if (!raw) {
             fx->log("menu extension %s for %s: file not found", prefabs[i].prefab, menu);
             continue;
         }
-        fseek(f, 0, SEEK_END);
-        long fl = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        add = realloc(add, al + (size_t)fl + 2);
-        al += fread(add + al, 1, (size_t)fl, f);
-        add[al++] = '\n';
-        fclose(f);
-        n++;
+        if ((uint64_t)work_len + (uint64_t)got + 17 > UINT32_MAX) {
+            free(raw);
+            continue;
+        }
+
+        char *expanded_prefab = NULL;
+        size_t exp_len = 0;
+        int sub_applied = 0;
+        if (has_at) {
+            char selfbuf[320];
+            snprintf(selfbuf, sizeof selfbuf, "@Prefabs/%s", prefabs[i].prefab);
+            expanded_prefab = fme_xml_expand_at(c, raw, got, selfbuf, 0, &exp_len, &sub_applied);
+        }
+        const char *src_buf = expanded_prefab ? expanded_prefab : raw;
+        size_t src_len = expanded_prefab ? exp_len : got;
+        char *expanded2 = NULL;
+        if (!sub_applied && strcasestr(src_buf, "<include")) {
+            size_t got2 = 0;
+            expanded2 = fme_read_prefab_via_game(c, prefabs[i].prefab, &got2);
+            if (expanded2) { src_buf = expanded2; src_len = got2; }
+        }
+        size_t new_len = 0;
+        char *next = fme_xml_inject_into(work, work_len, prefabs[i].elem, src_buf, src_len, &new_len);
+        if (next) {
+            free(work);
+            work = next;
+            work_len = new_len;
+            n++;
+        }
+        free(expanded2);
+        free(expanded_prefab);
+        free(raw);
     }
-    if (!n) return;
-    held = gcalloc(1, len + (uint32_t)al + 16);
-    char *o = gp(held);
-    memcpy(o, t, (size_t)close);
-    memcpy(o + close, add, al);
-    memcpy(o + close + al, t + close, len - (size_t)close);
-    free(add);
-    wrs32(c->esp + 8, held);
-    wrs32(c->esp + 0xc, len + (uint32_t)al);
-    fx->log("menu extensions: %d prefabs added to %s (%s)", n, menu, (const char *)gp(name));
+
+    if (at_applied || n > 0) {
+        if (work_len > UINT32_MAX - 16) { free(work); return; }
+        held = gcalloc(1, (uint32_t)work_len + 16);
+        if (!held) { free(work); return; }
+        char *o = gp(held);
+        memcpy(o, work, work_len);
+        wrs32(c->esp + 8, held);
+        wrs32(c->esp + 0xc, (uint32_t)work_len);
+        fx->log("menu extensions: %d prefabs added to %s (%s)", n, menu, (const char *)gp(name));
+    }
+    free(work);
 }
 
 // ---- the menu cursor over the HUD ----
@@ -1076,7 +1766,7 @@ static float real_size(uint32_t fn) {
     return (float)v;
 }
 static int c_getcursorpos(const FMECall *c, double *r) {
-    ARGS(1);
+    ARGS(2);
     uint32_t im = rds32(FNV_INTERFACE);
     float w, h;
     screen_size(&w, &h);
@@ -1251,15 +1941,6 @@ static int c_ammoeffecttrait(const FMECall *c, double *r) {   // TESAmmoEffect: 
     *r = a[1].u == 0 ? rds32(f + 0x24) : a[1].u == 1 ? rds32(f + 0x28) : a[1].u == 2 ? rdsf(f + 0x2c) : 0;
     return 1;
 }
-static int c_armorclass(const FMECall *c,
-                        double *r) {   // 1 light, 2 medium, 3 heavy (the biped flags at +0x78: 0x08 medium, 0x80 heavy)
-    ARGS(1);
-    uint32_t f = a[0].u;
-    if (!f || rds8(f + 4) != 24) return 1;
-    uint8_t fl = rds8(f + 0x78);
-    *r = fl & 0x80 ? 3 : fl & 0x08 ? 2 : 1;
-    return 1;
-}
 int fme_ui_loaded(const char *path);
 const char *fme_ui_string(const char *path);   // fme_nvse_ui.c
 static int c_componentloaded(const FMECall *c, double *r) {
@@ -1270,12 +1951,11 @@ static int c_componentloaded(const FMECall *c, double *r) {
 // ClickMenuButton "tile path" [times]: the menu told its tile was clicked, as a mouse click would (Menu::HandleClick,
 // the menu's 4th virtual: tile id, tile). "Menu#7" gives a tile id alone, with no tile. Only in menu mode; 1 when a
 // menu got the click.
-static int c_clickmenubutton(const FMECall *c, double *r) {
-    ARGS(2);
-    uint32_t times = HAS(1) ? a[1].u : 1, tile = 0, menu = 0;
-    if (!menu_mode() || !times) return 1;
+static int click_menu_tile_path(const char *path_in, uint32_t times) {
+    if (!menu_mode() || !times) return 0;
+    uint32_t tile = 0, menu = 0;
     char path[256];
-    snprintf(path, sizeof path, "%s", a[0].s);
+    snprintf(path, sizeof path, "%s", path_in);
     int32_t id = -1;
     char *hash = strchr(path, '#');
     if (hash) {
@@ -1287,14 +1967,14 @@ static int c_clickmenubutton(const FMECall *c, double *r) {
         }
     } else {
         tile = ui_tile(path);
-        if (!tile) return 1;
+        if (!tile) return 0;
         menu = fx->call_this(FNV_TILE_MENU, tile, 0, NULL);
         uint32_t g = gstrdup("id"), trait = fx->call(FNV_TILE_TRAIT, 1, &g);
         gfree(g);
         uint32_t v = fx->call_this(0x00a00f30u /* Tile::GetValue(trait) */, tile, 1, &trait);
         if (v) id = (int32_t)rdsf(v + 8);
     }
-    if (!menu) return 1;
+    if (!menu) return 0;
     // a list entry is only taken when the pointer is over it (the menu keeps the entry under the pointer); tests run
     // without a mouse say so first, as the pointer would (the menu's 5th virtual)
     static int hovers = -1;
@@ -1304,7 +1984,17 @@ static int c_clickmenubutton(const FMECall *c, double *r) {
         if (hovers && tile) fx->call_this(rds32(rds32(menu) + 0x10), menu, 2, args);
         fx->call_this(rds32(rds32(menu) + 0xc), menu, 2, args);
     }
-    *r = 1;
+    return 1;
+}
+static int c_clickmenubutton(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t times = HAS(1) ? a[1].u : 1;
+    if (click_menu_tile_path(a[0].s, times)) *r = 1;
+    return 1;
+}
+static int c_click_menu_tile(const FMECall *c, double *r) {
+    ARGS(1);
+    if (click_menu_tile_path(a[0].s, 1)) *r = 1;
     return 1;
 }
 static int c_getuistring(const FMECall *c, double *r) {
@@ -2182,7 +2872,7 @@ static int c_setperkvalue1(const FMECall *c, double *r) {   // perk, entry index
     ARGS(3);
     uint32_t e = a[0].u ? perk_entry(a[0].u, (int)a[1].u) : 0,
              d = e && rds32(e) == VT_ENTRYPOINT_ENTRY ? rds32(e + 0xc) : 0;
-    if (d && rds32(d) == VT_ONE_VALUE) {
+    if (d && (rds32(d) == VT_ONE_VALUE || rds32(d) == 0x01046300u)) {
         wrsf(d + 4, a[2].f);
         *r = 1;
     }
@@ -2206,15 +2896,91 @@ static int c_seteffecttrait(const FMECall *c,
     *r = 1;
     return 1;
 }
+static double armor_class(uint32_t actor, uint32_t armor) {
+    if (!armor && is_actor(actor)) armor = fme_equipped_object(actor, 2);
+    if (!armor || FORM_TYPE(armor) != 24) return 0;
+    uint8_t flags = rds8(armor + 0x78);
+    return flags & 0x80 ? 3 : flags & 8 ? 2 : 1;
+}
+static double spell_target(uint32_t actor, uint32_t item) {
+    if (!is_actor(actor) || !item) return 0;
+    uint32_t mt = fx->call_this(rds32(rds32(actor) + 4 * 103), actor, 0, NULL);
+    uint32_t args[] = {item, 1};
+    return mt && (fx->call_this(FNV_HAS_SPELL, mt, 2, args) & 0xff);
+}
+int fme_actor_faction_rank(uint32_t actor, uint32_t faction);
+static double in_faction_list(uint32_t actor, uint32_t list) {
+    if (!is_actor(actor) || !list || FORM_TYPE(list) != 85) return 0;
+    for (uint32_t node = list + 0x18; node; node = rds32(node + 4)) {
+        uint32_t faction = rds32(node);
+        if (faction && FORM_TYPE(faction) == 8 && fme_actor_faction_rank(actor, faction) >= 0) return 1;
+    }
+    return 0;
+}
+static double radiation_level(uint32_t actor, uint32_t unused) {
+    (void)unused;
+    uint32_t proc = is_actor(actor) ? rds32(actor + 0x68) : 0;
+    if (!proc || rds32(proc + 0x28)) return 0;
+    // HighProcess radiation rates. For NPCs these cached values approximate the
+    // emitter and water scan JIP performs separately.
+    double rate = rdsf(proc + 0x238) + rdsf(proc + 0x23c);
+    uint32_t fn = rds32(rds32(proc) + 0x76c);
+    if (fn) {
+        fx->call_this(fn, proc, 0, NULL);
+        rate += fpop(&(FMECall){.cpu = rt_cpu()});
+    }
+    return rate;
+}
+static int c_armorclass(const FMECall *c, double *r) {
+    ARGS(1);
+    *r = armor_class(c->this_obj, a[0].u);
+    return 1;
+}
 static int c_isspelltarget(const FMECall *c, double *r) {
     ARGS(1);
-    uint32_t actor = c->this_obj;
-    if (!is_actor(actor) || !a[0].u) return 1;
-    uint32_t mt = fx->call_this(rds32(rds32(actor) + 4 * 103), actor, 0, NULL);
-    if (!mt) return 1;
-    uint32_t ha[2] = {a[0].u, 1};
-    *r = (fx->call_this(FNV_HAS_SPELL, mt, 2, ha) & 0xff) != 0;
+    *r = spell_target(c->this_obj, a[0].u);
     return 1;
+}
+static int c_in_faction_list(const FMECall *c, double *r) {
+    ARGS(1);
+    *r = in_faction_list(c->this_obj, a[0].u);
+    return 1;
+}
+static int c_radiation(const FMECall *c, double *r) {
+    *r = radiation_level(c->this_obj, 0);
+    return 1;
+}
+// CTDA calls Eval(thisObj, arg1, arg2, result) with resolved arguments.
+// It does not pass a script bytecode stream to Execute.
+typedef double (*ConditionFn)(uint32_t, uint32_t);
+static void condition_tramp(CPU *c, uintptr_t ctx) {
+    uint32_t out = ARG(3);
+    if (out) wrsd(out, ((ConditionFn)ctx)(ARG(0), ARG(1)));
+    c->eax = 1;
+}
+static double immersion(const FMECall *);
+static double eval_water(uint32_t actor, uint32_t unused) {
+    return immersion(&(FMECall){.this_obj = actor}) > 0;
+}
+static double eval_ranged(uint32_t actor, uint32_t unused) {
+    uint32_t weapon = is_actor(actor) ? fme_equipped_object(actor, 5) : 0;
+    return weapon && FORM_TYPE(weapon) == 40 && (fx->call_this(0x4c0c30, weapon, 0, NULL) & 255);
+}
+static double eval_perk(uint32_t actor, uint32_t perk) {
+    if (!is_actor(actor) || !perk || FORM_TYPE(perk) != 86) return -1;
+    return fx->call_this(rds32(rds32(actor) + 0x4a0), actor, 2, (uint32_t[]){perk, 0}) & 255;
+}
+static int c_ranged(const FMECall *c, double *r) {
+    *r = eval_ranged(c->this_obj, 0);
+    return 1;
+}
+uint32_t fme_jip_condition(FMEExecute fn, const char *name) {
+    ConditionFn eval = fn == c_armorclass ? armor_class : fn == c_isspelltarget ? spell_target :
+                       fn == c_in_faction_list ? in_faction_list : fn == c_radiation ? radiation_level : NULL;
+    if (!strcmp(name, "IsInWater")) eval = eval_water;
+    if (!strcmp(name, "IsEquippedWeaponRanged")) eval = eval_ranged;
+    if (!strcmp(name, "GetPerkRank")) eval = eval_perk;
+    return eval ? rt_host_fn_ctx(condition_tramp, (uintptr_t)eval, name) : 0;
 }
 static int c_ironsights(const FMECall *c, double *r) {
     (void)c;
@@ -2595,6 +3361,7 @@ void fme_ev_hitdata(CPU *c) {
     v = id_of(rds32(hit + 0x30));
     memcpy(h->d + 0x30, &v, 4);
     pthread_mutex_unlock(&evmu);
+    vnv_critical(actor, hit);
     ev_now(c, EV_HIT, actor, 0, 0);
 }
 void fme_ev_health(CPU *c) {
@@ -2904,6 +3671,7 @@ static struct {
 static int n_nosave;
 void fme_nosave_reset(void) {
     n_nosave = 0;
+    vnv_reset();
 }
 static int saves_blocked(uint32_t kinds) {
     for (int i = 0; i < n_nosave; i++)
@@ -2959,6 +3727,60 @@ static int c_getactorvaluealt(const FMECall *c, double *r) {
 static int c_ysigettagtrait(const FMECall *c, double *r) {
     *r = fme_str_new("", mod_of(c));
     return 1;
+}
+
+static int ptr_ok(uint32_t p) {
+    return p > 0x10000 && p < 0xFF000000;
+}
+
+// ---- NiAVObject / NiNode walking: GetNifBlockTranslation, GetAnimSequenceFrequency, PlayAnimSequence ----
+// NiObjectNET: name (a NiFixedString's char *) +8, controller list +0xc. NiAVObject: parent +0x18, flags +0x30, local
+// NiTransform +0x34, world +0x68 (a NiTransform is a 0x24 rotation then its translation, so local translate 0x58 and
+// world translate 0x8c; JIP LN NVSE's netimmerse.h and CommonLibNV's NiAVObject.h agree). NiNode: children +0x9c, a
+// NiTArray {data +4, capacity +8, firstFree +0xa, numObjs +0xc}. Every read here is bounds-checked: a scene graph
+// belongs to the game and a command must never take it on faith.
+
+static uint32_t nif_root(uint32_t ref) {   // the reference's 3D: render state +0x64, its NiNode +0x14
+    uint32_t rs = ref ? rds32(ref + 0x64) : 0;
+    return ptr_ok(rs) ? rds32(rs + 0x14) : 0;
+}
+static int ni_name_is(uint32_t node, const char *name) {
+    uint32_t n = rds32(node + 8);
+    return n && ptr_ok(n) && name && name[0] && !strcasecmp((const char *)gp(n), name);
+}
+static uint32_t ni_children_data(uint32_t node, uint32_t *count) {   // a NiNode's children, 0 when it isn't one
+    uint32_t vt = rds32(node), data, cap, first, objs;
+    *count = 0;
+    if (!ptr_ok(vt)) return 0;
+    // virtual 3 (vtbl + 0xc) is NiObject::GetAsNiNode: the object itself, or 0 when it isn't a node
+    if (!ptr_ok(fx->call_this(rds32(vt + 0xc), node, 0, NULL))) return 0;
+    data = rds32(node + 0xa0);
+    cap = rds16(node + 0xa4);
+    first = rds16(node + 0xa6);
+    objs = rds16(node + 0xa8);
+    if (!ptr_ok(data) || !cap) return 0;
+    *count = first && first <= cap ? first : objs && objs <= cap ? objs : 0;
+    return *count ? data : 0;
+}
+// the block by name, depth first. depth and the child count are capped: a malformed graph can never run away
+static uint32_t nif_find_block(uint32_t node, const char *name, int depth) {
+    if (!ptr_ok(node) || depth > 24 || !name || !name[0]) return 0;
+    if (ni_name_is(node, name)) return node;
+    uint32_t count = 0, data = ni_children_data(node, &count);
+    if (!data) return 0;
+    if (count > 256) count = 256;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t child = rds32(data + 4u * i);
+        uint32_t hit = nif_find_block(child, name, depth + 1);
+        if (hit) return hit;
+    }
+    return 0;
+}
+// JIP pcNode bit 0 selects the third-person tree and bit 1 the first-person tree.
+static uint32_t vnv_root(uint32_t ref, unsigned pc) {
+    if (!ref) return 0;
+    if (ref == player() && pc && !(pc & 1)) return rds32(ref + 0x694);
+    return nif_root(ref);
 }
 
 // fme_nvse_refs.c: JIP's item commands
@@ -3135,14 +3957,3720 @@ static void msgbox_frame(void) {
     }
 }
 
+// JIP, JohnnyGuitar and ShowOff commands used by the Viva New Vegas base profile.
+// All pointers below are guest virtual addresses. Never hold a guest object across frames.
+extern int fme_showoff_read(const FMECall *, double *);
+extern int fme_showoff_clear(const FMECall *, double *);
+extern int fme_showoff_save(const FMECall *, double *);
+static IniVal *cached_setting(const FMECall *c, const char *key, const char *file) {
+    if (strstr(file, "..") || *file == '/' || *file == '\\')
+        return NULL;
+    FMEArg f = {.type = FME_PARAM_STRING};
+    snprintf(f.s, sizeof f.s, "%s", file);
+    for (char *p = f.s; *p; p++)
+        if (*p == '\\')
+            *p = '/';
+    char name[128], trim[128];
+    snprintf(trim, sizeof trim, "%s", key);
+    size_t len = strlen(trim);
+    while (len && isspace((unsigned char)trim[len - 1]))
+        trim[--len] = 0;
+    return ini_arg(c, trim, &f, 0, name, sizeof name);
+}
+const char *fme_cached_string(const FMECall *c, const char *key, const char *file, const char *fallback) {
+    IniVal *v = cached_setting(c, key, file);
+    return v ? v->val : fallback;
+}
+double fme_cached_ini(const FMECall *c, const char *key, const char *file, double fallback) {
+    IniVal *v = cached_setting(c, key, file);
+    if (!v)
+        return fallback;
+    char *end;
+    double d = strtod(v->val, &end);
+    return end == v->val ? fallback : d;
+}
+static void ini_normalize_name(const char *file, char *name, size_t n) {
+    snprintf(name, n, "%s", file);
+    for (char *p = name; *p; p++)
+        if (*p == '\\') *p = '/';
+    const char *base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    if (!strchr(base, '.')) strncat(name, ".ini", n - strlen(name) - 1);
+}
+int fme_clear_ini(const char *file) {
+    char name[128];
+    ini_normalize_name(file, name, sizeof name);
+    if (!strcasecmp(name, "../NVSE/Plugins/nvse_stewie_tweaks.ini"))
+        stewie_overrides_loaded = 0;
+    int cleared = 0;
+    for (int i = nloaded - 1; i >= 0; i--)
+        if (!strcasecmp(name, ini_loaded[i])) {
+            --nloaded;
+            if (i != nloaded)
+                memcpy(ini_loaded[i], ini_loaded[nloaded], sizeof ini_loaded[i]);
+            cleared = 1;
+        }
+    int keep = 0;
+    for (int i = 0; i < nini; i++)
+        if (strcasecmp(ini[i].file, name))
+            ini[keep++] = ini[i];
+        else free(ini[i].val);
+    cleared |= keep != nini;
+    nini = keep;
+    return cleared;
+}
+int fme_save_ini(const char *file) {
+    char name[128];
+    ini_normalize_name(file, name, sizeof name);
+    return ini_save(name);
+}
+
+// The itr-nvse script runner registers an MCMExtUpdate callback that
+// invokes ReloadPluginConfig. Only enable the implemented toggle when its
+// config explicitly requests it. Never choose a response to a multi-way prompt.
+static int itr_quick_close = -1;
+int fme_reload_itr(void) {
+    const char *file = "itr-nvse.ini";
+    fme_clear_ini(file);
+    ini_load(file);
+    IniVal *entry = ini_find(file, "Tweaks", "bMessageBoxQuickClose", 0);
+    itr_quick_close = entry && atoi(entry->val) != 0;
+    if (getenv("FME_EVENT_TRACE") && entry) fx->log("itr: quick close = %d", itr_quick_close);
+    return entry != NULL;
+}
+// The list also has decoration tiles. Only the MM_Button children are choices.
+static uint32_t itr_only_button(uint32_t list) {
+    if (!list) return 0;
+    uint32_t button = 0, node = rds32(list + 4);
+    for (unsigned i = 0; node && i < 64; i++, node = rds32(node)) {
+        uint32_t tile = rds32(node + 8);
+        uint32_t name = tile ? rds32(tile + 0x20) : 0;
+        if (!name || strcasecmp((char *)gp(name), "MM_Button")) continue;
+        if (button) return 0;
+        button = tile;
+    }
+    return node ? 0 : button;
+}
+static unsigned top_menu_id(uint32_t im) {
+    unsigned top = 0;
+    for (unsigned i = 0; i < 10; i++) {
+        unsigned id = rds32(im + 0x114 + 4 * i);
+        if (!id) break;
+        top = id;
+    }
+    return top;
+}
+static void itr_frame(void) {
+    static int was_down;
+    if (itr_quick_close < 0) fme_reload_itr();
+    if (!itr_quick_close) return;
+    uint32_t msg = rds32(0x011da4f0u); // MessageMenu singleton
+    if (!msg) {
+        was_down = 0;
+        return;
+    }
+    int down = fme_key_down(28) || fme_key_down(57);
+    int pressed = down && !was_down;
+    was_down = down;
+    if (!pressed || !menu_mode()) return;
+    uint32_t im = rds32(0x011d8a80u);
+    // Keyboard navigation may leave focus empty. Check the top of the
+    // menu stack in that case, just like GetActiveMenuMode.
+    uint32_t active = rds32(im + 0xd0);
+    if (active ? active != msg : top_menu_id(im) != 1001) return;
+    uint32_t tile = itr_only_button(rds32(msg + 0x38)); // MM_ButtonList, tile ID 4
+    if (!tile) return;
+    // MessageMenu::HandleClick expects ID 7 and the actual selected tile.
+    fx->call_this(0x007aa070, msg, 2, (uint32_t[]){7, tile});
+    if (getenv("FME_EVENT_TRACE")) fx->log("itr: acknowledged single-button message");
+}
+
+static int c_exact_xp(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t p = player(), q[] = {24, a[0].u, 0};
+    if (p) {
+        fx->call_this(rds32(rds32(p) + 0x3a8), p, 3, q);
+        uint32_t audio = rds32(0x11f6d98), s[] = {0x106f354, 0x121};
+        if (audio)
+            fx->call_this(0xad7fa0, audio, 2, s);
+    }
+    return 1;
+}
+static int c_ref_flag(const FMECall *c, double *r) {
+    ARGS(1);
+    if (c->this_obj)
+        *r = !!(rds32(c->this_obj + 8) & a[0].u);
+    return 1;
+}
+static int c_change_ref_flag(const FMECall *c, double *r) {
+    ARGS(2);
+    if (c->this_obj) {
+        uint32_t p = c->this_obj + 8, v = rds32(p);
+        wrs32(p, a[1].u ? v | a[0].u : v & ~a[0].u);
+    }
+    return 1;
+}
+static int c_persist_ref(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t ref = c->this_obj, on = !!a[0].u;
+    if (ref && !!(rds32(ref + 8) & 0x400) != on)
+        fx->call_this(0x565480, ref, 1, &on);
+    return 1;
+}
+static int c_projectile_flag(const FMECall *c, double *r) {
+    ARGS(2);
+    if (a[0].u && FORM_TYPE(a[0].u) == 0x33 && a[1].u < 16)
+        *r = (rds16(a[0].u + 0x60) >> a[1].u) & 1;
+    return 1;
+}
+static int c_set_projectile_flag(const FMECall *c, double *r) {
+    ARGS(3);
+    if (a[0].u && FORM_TYPE(a[0].u) == 0x33 && a[1].u < 16) {
+        uint32_t p = a[0].u + 0x60, v = rds16(p), mask = 1u << a[1].u;
+        wrs16(p, a[2].u ? v | mask : v & ~mask);
+    }
+    return 1;
+}
+static int c_world_flag(const FMECall *c, double *r) {
+    ARGS(3);
+    if (a[0].u && FORM_TYPE(a[0].u) == 0x41 && a[1].u < 8) {
+        uint32_t p = a[0].u + 0x4c, v = rds8(p), mask = 1u << a[1].u;
+        wrs8(p, a[2].u ? v | mask : v & ~mask);
+    }
+    return 1;
+}
+static int c_get_proj_expl(const FMECall *c, double *r) {
+    ARGS(1);
+    if (a[0].u && FORM_TYPE(a[0].u) == 0x33)
+        ret_fid(r, rds32(a[0].u + 0x84));
+    return 1;
+}
+static int c_set_proj_expl(const FMECall *c, double *r) {
+    ARGS(2);
+    if (a[0].u && FORM_TYPE(a[0].u) == 0x33 && (!a[1].u || FORM_TYPE(a[1].u) == 0x51))
+        wrs32(a[0].u + 0x84, a[1].u);
+    return 1;
+}
+static int c_ammo_proj(const FMECall *c, double *r) {
+    ARGS(1);
+    if (a[0].u && FORM_TYPE(a[0].u) == 41)
+        ret_fid(r, rds32(a[0].u + 0xb4));
+    return 1;
+}
+static int c_explosion_number(const FMECall *c, double *r) {
+    ARGS(2);
+    static const uint8_t offsets[] = {0x74, 0x78, 0x7c, 0x8c, 0x98, 0x9c, 0xa0, 0xa4};
+    if (a[0].u && FORM_TYPE(a[0].u) == 0x51 && a[1].u < sizeof offsets) {
+        uint32_t p = a[0].u + offsets[a[1].u];
+        *r = a[1].u == 7 ? rds8(p) : rdsf(p);
+    }
+    return 1;
+}
+static int c_explosion_form(const FMECall *c, double *r) {
+    ARGS(2);
+    static const uint8_t offsets[] = {0x80, 0x84, 0x94, 0x90, 0x70, 0x58};
+    if (a[0].u && FORM_TYPE(a[0].u) == 0x51 && a[1].u < sizeof offsets)
+        ret_fid(r, rds32(a[0].u + offsets[a[1].u]));
+    return 1;
+}
+static int is_proj_ref(uint32_t f) {
+    uint32_t t = f ? FORM_TYPE(f) : 0;
+    return (t >= 0x3d && t <= 0x40) || t == 0x69;
+}
+static int c_projectile_weapon(const FMECall *c, double *r) {
+    *r = 0;
+    if (is_proj_ref(c->this_obj))
+        ret_fid(r, rds32(c->this_obj + 0xf8));
+    return 1;
+}
+static int c_proj_source_set(const FMECall *c, double *r) {
+    ARGS(1);
+    if (is_proj_ref(c->this_obj))
+        wrs32(c->this_obj + 0xfc, a[0].u);
+    return 1;
+}
+static int c_detonation(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t p = c->this_obj, b = p ? rds32(p + 0x20) : 0;
+    if (p && FORM_TYPE(p) == 0x3e && b && FORM_TYPE(b) == 0x33 && (rds16(b + 0x60) & 4))
+        wrsf(p + 0xe4, a[0].f);
+    return 1;
+}
+static uint32_t weapon_sound_slot(uint32_t f, uint32_t i) {
+    if (!f || FORM_TYPE(f) != 40 || i > 13)
+        return 0;
+    return f + (i < 12 ? 0x21c + 4 * i : 0xec + 4 * (i - 12));
+}
+static int c_sound_get(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t p = weapon_sound_slot(a[0].u, a[1].u);
+    if (p)
+        ret_fid(r, rds32(p));
+    return 1;
+}
+static int c_sound_set(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t p = weapon_sound_slot(a[0].u, a[1].u);
+    if (p && (!a[2].u || FORM_TYPE(a[2].u) == 13))
+        wrs32(p, a[2].u);
+    return 1;
+}
+static int c_shell_model(const FMECall *c, double *r) {
+    ARGS(2);
+    if (a[0].u && FORM_TYPE(a[0].u) == 40) {
+        uint32_t s = gstrdup(a[1].s), args[] = {s, 0};
+        fx->call_this(FNV_BSSTRING_SET, a[0].u + 0x1d4, 2, args);
+        gfree(s);
+    }
+    return 1;
+}
+static int c_perk_function(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t e = perk_entry(a[0].u, (int)a[1].u);
+    *r = e && rds32(e) == VT_ENTRYPOINT_ENTRY ? (int)rds8(e + 8) : -1;
+    return 1;
+}
+static uint32_t perk_second(uint32_t perk, int i) {
+    uint32_t e = perk_entry(perk, i), d = e && rds32(e) == VT_ENTRYPOINT_ENTRY ? rds32(e + 12) : 0;
+    return d && rds32(d) == 0x01046300u ? d + 8 : 0;
+}
+static int c_perk_get2(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t p = perk_second(a[0].u, a[1].u);
+    *r = p ? rdsf(p) : -1;
+    return 1;
+}
+static int c_perk_set2(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t p = perk_second(a[0].u, a[1].u);
+    if (p)
+        wrsf(p, a[2].f);
+    return 1;
+}
+static int c_effect_number(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t e = effect_item(a[0].u, a[1].u);
+    if (e && a[2].u < 4)
+        *r = (int32_t)rds32(e + 4 * a[2].u);
+    return 1;
+}
+static int c_effect_base_set(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t e = effect_item(a[0].u, a[1].u), b = base_effect(a[2].u);
+    if (e && b) {
+        wrs32(e + 0x14, b);
+        wrs32(e + 0x10, rds32(b + 0x9c));
+    }
+    return 1;
+}
+static int c_template_mask(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = a[1].u ? a[1].u : is_actor(c->this_obj) ? rds32(c->this_obj + 0x20) : 0;
+    if (f && (FORM_TYPE(f) == 42 || FORM_TYPE(f) == 43))
+        *r = !!(rds16(f + 0x4a) & a[0].u);
+    return 1;
+}
+static int c_skeleton(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = a[0].u, path = 0;
+    for (int i = 0; f && i < 32 && (FORM_TYPE(f) == 42 || FORM_TYPE(f) == 43); i++) {
+        path = rds32(f + 0xe0);
+        if (!(rds16(f + 0x4a) & 64))
+            break;
+        f = rds32(f + 0x54);
+    }
+    *r = fme_str_new(path ? (char *)gp(path) : "", mod_of(c));
+    return 1;
+}
+static int c_ragdolled(const FMECall *c, double *r) {
+    uint32_t p = is_actor(c->this_obj) ? rds32(c->this_obj + 0x68) : 0;
+    *r = p && rds32(p + 0x28) <= 1 && rds8(p + 0x13c) == 1;
+    return 1;
+}
+static int c_cripple(const FMECall *c, double *r) {
+    ARGS(2);
+    if (is_actor(c->this_obj) && a[0].u <= 6) {
+        uint32_t q[] = {25 + a[0].u, 0xc2c80000u, a[1].u}; // -100.0f
+        fx->call_this(rds32(rds32(c->this_obj) + 0x3ac), c->this_obj, 3, q);
+    }
+    return 1;
+}
+static int c_actor_level_list(const FMECall *c, double *r) {
+    ARGS(1);
+    if (a[0].u > 3)
+        return 1;
+    uint32_t pm = 0x11e0e80, objects = rds32(pm + 8), offset = pm + 4 * a[0].u;
+    uint32_t first = rds32(offset + 0x14), end = rds32(offset + 0x24);
+    if (!objects || end > rds16(pm + 12))
+        return 1;
+    uint32_t arr = 0;
+    for (uint32_t i = first; i < end; i++) {
+        uint32_t f = rds32(objects + 4 * i);
+        if (!is_actor(f))
+            continue;
+        if (!arr)
+            arr = fme_arr_new(ARR_ARRAY, mod_of(c));
+        fme_arr_push(arr, &(Val){.type = V_FORM, .form = FORM_ID(f)});
+    }
+    *r = arr;
+    return 1;
+}
+// ActiveEffect stores a MagicItem component, not its owning TESForm.
+static uint32_t magic_owner(uint32_t mi) {
+    if (mi < 0x10030)
+        return 0;
+    uint32_t t = FORM_TYPE(mi - 0x18);
+    if (t == 19 || t == 20)
+        return mi - 0x18;
+    t = FORM_TYPE(mi - 0x30);
+    return t == 29 || t == 47 ? mi - 0x30 : 0;
+}
+static int c_temp_effects(const FMECall *c, double *r) {
+    *r = 0;
+    if (!is_actor(c->this_obj))
+        return 1;
+    uint32_t target = c->this_obj + 0x94, head = fx->call_this(rds32(rds32(target) + 8), target, 0, NULL), arr = 0;
+    for (uint32_t n = head; n; n = rds32(n + 4)) {
+        uint32_t e = rds32(n);
+        if (!e || !rds8(e + 0x10) || rds8(e + 0x13))
+            continue;
+        uint32_t item = rds32(e + 12), base = item ? rds32(item + 0x14) : 0, f = magic_owner(rds32(e + 8));
+        if (!base || !f || (int32_t)rds32(item + 8) <= 0)
+            continue;
+        uint32_t kind = rds32(base + 0x98), flags = rds32(base + 0x58);
+        if (kind && !(kind == 1 && (flags & 0x2000)) && !(kind >= 11 && kind <= 13) && kind != 24 && kind <= 33)
+            continue;
+        uint32_t caster = rds32(e + 0x28),
+                 actor = caster ? fx->call_this(rds32(rds32(caster) + 0x2c), caster, 0, NULL) : 0;
+        double duration = rdsf(e + 0x20), left = duration - rdsf(e + 4);
+        Val values[] = {{.type = V_FORM, .form = FORM_ID(f)},
+                        {.type = V_FORM, .form = FORM_ID(base)},
+                        {.type = V_NUM, .n = (flags & 2) ? (double)(int32_t)rds32(item) : fabs(rdsf(e + 0x1c))},
+                        {.type = V_NUM, .n = left},
+                        {.type = V_FORM, .form = id_of(actor)},
+                        {.type = V_NUM, .n = duration}};
+        if (!arr)
+            arr = fme_arr_new(ARR_ARRAY, mod_of(c));
+        uint32_t sub = fme_arr_new(ARR_ARRAY, mod_of(c));
+        for (int i = 0; i < 6; i++)
+            fme_arr_push(sub, &values[i]);
+        fme_arr_push(arr, &(Val){.type = V_ARR, .arr = sub});
+        Arr *rows = fme_arr(arr);
+        for (uint32_t j = rows->n - 1; j > 0; j--) {
+            Val *prev = &rows->el[j - 1].v;
+            if (fme_arr(prev->arr)->el[3].v.n <= left)
+                break;
+            rows->el[j].v = *prev;
+            prev->arr = sub;
+        }
+    }
+    *r = arr;
+    return 1;
+}
+int fme_item_health(uint32_t, float, int);
+uint32_t fme_slot_data(uint32_t, int, float *, uint32_t *);
+int fme_restore_slot(uint32_t, uint32_t, float, uint32_t, int, int);
+static int c_item_health(const FMECall *c, double *r) {
+    ARGS(2);
+    *r = fme_item_health(c->this_obj, a[0].f, a[1].u);
+    return 1;
+}
+static int c_no_unequip(const FMECall *c, double *r) {
+    uint32_t l = fme_invref_stack_list(c->this_obj);
+    *r = l && extra_of(l, 0x3e);
+    return 1;
+}
+static int c_slot_data(const FMECall *c, double *r) {
+    ARGS(1);
+    if (!is_actor(c->this_obj))
+        return 1;
+    float hp;
+    uint32_t mods, obj = fme_slot_data(c->this_obj, a[0].u, &hp, &mods);
+    if (obj) {
+        uint32_t arr = fme_arr_new(ARR_ARRAY, mod_of(c));
+        fme_arr_push(arr, &(Val){.type = V_FORM, .form = FORM_ID(obj)});
+        fme_arr_push(arr, &(Val){.type = V_NUM, .n = hp});
+        fme_arr_push(arr, &(Val){.type = V_NUM, .n = mods});
+        *r = arr;
+    }
+    return 1;
+}
+static int c_restore_slot(const FMECall *c, double *r) {
+    ARGS(3);
+    Arr *arr = fme_arr(a[0].u);
+    if (!is_actor(c->this_obj) || !arr || arr->n != 3 || arr->el[0].v.type != V_FORM || arr->el[1].v.type != V_NUM ||
+        arr->el[2].v.type != V_NUM)
+        return 1;
+    uint32_t f = fx->lookup_form(arr->el[0].v.form);
+    if (f)
+        *r = fme_restore_slot(c->this_obj, f, arr->el[1].v.n, arr->el[2].v.n, a[1].u, !HAS(2) || a[2].u);
+    return 1;
+}
+static int c_array_cat(const FMECall *c, double *r) {
+    ARGS(3);
+    Arr *dest = fme_arr(a[0].u), *src = fme_arr(a[1].u);
+    if (!dest || !src || dest->kind != src->kind || !src->n)
+        return 1;
+    // A self-concatenation may reallocate the element buffer.
+    uint32_t count = src->n;
+    for (uint32_t i = 0; i < count; i++) {
+        ArrEl el = src->el[i];
+        if (dest->kind == ARR_ARRAY)
+            fme_arr_push(a[0].u, &el.v);
+        else if (src != dest && (a[2].u || !fme_arr_get(a[0].u, &el.key)))
+            fme_arr_set(a[0].u, &el.key, &el.v);
+    }
+    *r = 1;
+    return 1;
+}
+// One auxiliary slot per key. A private prefix keeps maps separate from ordinary aux variables.
+// Preserve the temporary (*) and shared (_) name conventions for co-saves.
+enum MapOp { MAP_TYPE, MAP_FLOAT, MAP_REF, MAP_ADD_FLOAT, MAP_ADD_REF, MAP_STRING, MAP_ADD_STRING, MAP_ERASE, MAP_KEYS, MAP_DROP };
+static int refmap(const FMECall *c, double *r, enum MapOp op) {
+    int set = op == MAP_ADD_FLOAT || op == MAP_ADD_REF || op == MAP_ADD_STRING;
+    FMEArg a[3] = {{0}}, index = {.type = FME_PARAM_INT};
+    *r = 0;
+    if (!fx->extract_args(c, a, op >= MAP_KEYS ? 1 : set ? 3 : 2) || !a[0].s[0])
+        return 1;
+    FMEArg name = {.type = FME_PARAM_STRING};
+    const char *s = a[0].s;
+    if (snprintf(name.s, sizeof name.s, "%s%s\x1f%s", s[0] == '*' ? "*" : "", aux_mod(c, s) == 0xff ? "_" : "", s) >=
+        48)
+        return 1;
+    if (op >= MAP_KEYS) {
+        uint8_t mod = aux_mod(c, name.s);
+        for (int i = naux - 1; i >= 0; i--) {
+            Aux *v = aux + i;
+            if (v->mod != mod || strcasecmp(v->name, name.s))
+                continue;
+            if (op == MAP_DROP) {
+                aux_drop(v);
+                *r = 1;
+            } else {
+                if (!*r)
+                    *r = fme_arr_new(ARR_ARRAY, mod_of(c));
+                fme_arr_push((uint32_t)*r, &(Val){.type = V_FORM, .form = v->owner});
+            }
+        }
+    } else if (op == MAP_ERASE) {
+        Aux *v = aux_find(c,name.s,aux_owner(c,&a[1]),0);
+        if (v) { aux_drop(v); *r = 1; }
+    } else if (set) {
+        AuxVal *v = aux_slot(c, &name, &index, &a[2]);
+        if (v) {
+            v->type = op == MAP_ADD_FLOAT ? AUX_FLOAT : op == MAP_ADD_STRING ? AUX_STR : AUX_REF;
+            if (op == MAP_ADD_STRING) v->s = strdup(a[1].s);
+            v->n = op == MAP_ADD_FLOAT ? a[1].d : op == MAP_ADD_REF ? id_of(a[1].u) : 0;
+            *r = 1;
+        }
+    } else {
+        AuxVal *v = aux_get(c, &name, &index, &a[1]);
+        if (v) {
+            if (op == MAP_STRING && v->type == AUX_STR) *r = fme_str_new(v->s, mod_of(c));
+            if (op == MAP_TYPE)
+                *r = v->type;
+            if (op == MAP_FLOAT && v->type == AUX_FLOAT)
+                *r = v->n;
+            if (op == MAP_REF && v->type == AUX_REF) {
+                uint32_t id = (uint32_t)v->n;
+                memcpy(r, &id, 4);
+            }
+        }
+    }
+    return 1;
+}
+#define MAP_COMMAND(fn, kind)                                                                                          \
+    static int fn(const FMECall *c, double *r) {                                                                       \
+        return refmap(c, r, kind);                                                                                     \
+    }
+MAP_COMMAND(c_map_type, MAP_TYPE)
+MAP_COMMAND(c_map_float, MAP_FLOAT)
+MAP_COMMAND(c_map_ref, MAP_REF)
+MAP_COMMAND(c_map_set_float, MAP_ADD_FLOAT)
+MAP_COMMAND(c_map_set_ref, MAP_ADD_REF)
+MAP_COMMAND(c_map_keys, MAP_KEYS)
+MAP_COMMAND(c_map_drop, MAP_DROP)
+MAP_COMMAND(c_map_erase, MAP_ERASE)
+MAP_COMMAND(c_map_string, MAP_STRING)
+MAP_COMMAND(c_map_set_string, MAP_ADD_STRING)
+#undef MAP_COMMAND
+
+uint32_t fme_edid_find(const char *);
+static int c_editor_lookup(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t id = fme_edid_find(a[0].s);
+    memcpy(r, &id, 4);
+    return 1;
+}
+static int c_message_time(const FMECall *c, double *r) {
+    (void)c;
+    *r = 2.0; // JIP's default UI message duration in seconds
+    return 1;
+}
+// Hooks may fire on worker threads. Match filters at capture time, queue only IDs,
+// and invoke the scripts after releasing the mutex (callbacks can register more).
+enum VEvent {
+    COMPLETE,
+    STOP,
+    PERK_ADD,
+    PERK_REMOVE,
+    PLAYER_AV,
+    PROCESS,
+    ACTION,
+    GROUP,
+    RAGDOLL,
+    CRITICAL,
+    CONTROL_DOWN, CONTROL_UP, MOUSEOVER, UI_DELTA, SLEEP_WAIT,
+    SETTINGS_UPDATE,
+    DIALOG_TOPIC,
+    QUEST_STAGE,
+    NOTE_ADDED,
+    CROSSHAIR,
+    V_EVENT_COUNT
+};
+typedef struct {
+    uint32_t script, filter, source, weapon, flags;
+    int number;
+} VHandler;
+typedef struct {
+    uint32_t script, self;
+    int count;
+    Val args[3];
+} VCall;
+static pthread_mutex_t vmu = PTHREAD_MUTEX_INITIALIZER;
+static VHandler vh[V_EVENT_COUNT][128];
+static int nvhandlers[V_EVENT_COUNT];
+static _Atomic unsigned listeners;
+static VCall pending[512];
+static int npending;
+static struct { uint32_t script, self, cell; } cells[256];
+static uint32_t emittance_weather;
+static void vnv_clear_records(void) __attribute__((unused));
+static void vnv_clear_callbacks(void);
+static void vnv_nodes_reset(void);
+static int v_is_johnny(enum VEvent kind) {
+    return kind <= PROCESS || kind == CROSSHAIR || kind == SETTINGS_UPDATE || kind == UI_DELTA || kind == SLEEP_WAIT;
+}
+static void vnv_reset(void) {
+    vnv_clear_callbacks();
+    vnv_nodes_reset();
+    memset(cells, 0, sizeof cells);
+    nlater = 0;
+    emittance_weather = 0;
+    pthread_mutex_lock(&vmu);
+    npending = 0;
+    for (int k = 0; k < V_EVENT_COUNT; k++) {
+        if (!v_is_johnny((enum VEvent)k)) continue;
+        int w = 0;
+        for (int i = 0; i < nvhandlers[k]; i++)
+            if (!(vh[k][i].flags & 1u)) vh[k][w++] = vh[k][i];
+        nvhandlers[k] = w;
+    }
+    unsigned mask = 0;
+    for (int k = 0; k < V_EVENT_COUNT; k++)
+        if (nvhandlers[k]) mask |= 1u << k;
+    atomic_store(&listeners, mask);
+    pthread_mutex_unlock(&vmu);
+}
+static int vregister(const FMECall *c, double *r, enum VEvent kind, int n) {
+    FMEArg a[5] = {{0}};
+    *r = 0;
+    if (!fx->extract_args(c, a, n))
+        return 1;
+    int johnny = v_is_johnny(kind);
+    uint32_t script = a[johnny].u;
+    if (!script || FORM_TYPE(script) != 0x11)
+        return 1;
+    VHandler h = {.script = FORM_ID(script), .number = -1};
+    if (johnny) {
+        h.flags = a[2].u;
+        if (kind == PLAYER_AV || kind == UI_DELTA || kind == SLEEP_WAIT)
+            h.number = HAS(3) ? (int)a[3].u : -1;
+        else
+            h.filter = id_of(a[3].u);
+        if ((kind == PROCESS || kind == CROSSHAIR) && HAS(4))
+            h.number = (int)a[4].u;
+    } else if (kind == CONTROL_DOWN || kind == CONTROL_UP || kind == MOUSEOVER) {
+        if (HAS(2)) h.number = a[2].u;
+    } else if (kind == DIALOG_TOPIC || kind == QUEST_STAGE) {
+        if (!a[2].u) return 1;
+        h.filter = id_of(a[2].u);
+        if (kind == QUEST_STAGE) h.number = a[3].u;
+    } else if (kind == GROUP || kind == ACTION) {
+        h.filter = id_of(a[2].u);
+        h.number = (int)a[3].u;
+    } else if (kind == CRITICAL) {
+        // XMarker is used as a wildcard for an omitted target or source.
+        if (is_actor(a[2].u))
+            h.filter = FORM_ID(a[2].u);
+        if (a[3].u && FORM_TYPE(a[3].u) >= 58 && FORM_TYPE(a[3].u) <= 64)
+            h.source = FORM_ID(a[3].u);
+        h.weapon = id_of(a[4].u);
+    }
+    pthread_mutex_lock(&vmu);
+    int *count = &nvhandlers[kind], i = 0;
+    for (; i < *count; i++)
+        if (!memcmp(&vh[kind][i], &h, sizeof h))
+            break;
+    if (a[!johnny].u) {
+        if (i == *count && i < 128)
+            vh[kind][(*count)++] = h;
+        *r = i < *count;
+    } else if (i < *count) {
+        vh[kind][i] = vh[kind][--*count];
+        *r = 1;
+    }
+    if (*count) atomic_fetch_or(&listeners, 1u << kind);
+    else atomic_fetch_and(&listeners, ~(1u << kind));
+    pthread_mutex_unlock(&vmu);
+    return 1;
+}
+#define V_HANDLER(fn, k, n)                                                                                            \
+    static int fn(const FMECall *c, double *r) {                                                                       \
+        return vregister(c, r, k, n);                                                                                  \
+    }
+V_HANDLER(c_crosshair_event, CROSSHAIR, 5)
+V_HANDLER(c_complete, COMPLETE, 4)
+V_HANDLER(c_stop_quest, STOP, 4)
+V_HANDLER(c_add_perk, PERK_ADD, 4)
+V_HANDLER(c_remove_perk, PERK_REMOVE, 4)
+V_HANDLER(c_player_av, PLAYER_AV, 4)
+V_HANDLER(c_proc_level, PROCESS, 5)
+V_HANDLER(c_anim_action, ACTION, 4)
+V_HANDLER(c_play_group, GROUP, 4)
+V_HANDLER(c_on_ragdoll, RAGDOLL, 2)
+V_HANDLER(c_on_crit, CRITICAL, 5)
+V_HANDLER(c_on_topic, DIALOG_TOPIC, 3)
+V_HANDLER(c_on_stage, QUEST_STAGE, 5)
+V_HANDLER(c_on_note, NOTE_ADDED, 2)
+V_HANDLER(c_control_down, CONTROL_DOWN, 3)
+V_HANDLER(c_control_up, CONTROL_UP, 3)
+V_HANDLER(c_mouseover, MOUSEOVER, 3)
+V_HANDLER(c_ui_delta, UI_DELTA, 4)
+V_HANDLER(c_sleep_wait, SLEEP_WAIT, 4)
+V_HANDLER(c_settings_update, SETTINGS_UPDATE, 3)
+#undef V_HANDLER
+static Val vform(uint32_t f) {
+    return (Val){.type = V_FORM, .form = id_of(f)};
+}
+static Val vnum(double n) {
+    return (Val){.type = V_NUM, .n = n};
+}
+static void vqueue(enum VEvent k, uint32_t self, uint32_t filter, int number, int n, Val a, Val b, Val d) {
+    pthread_mutex_lock(&vmu);
+    for (int i = 0; i < nvhandlers[k] && npending < 512; i++) {
+        VHandler h = vh[k][i];
+        if (h.filter && h.filter != id_of(filter))
+            continue;
+        if (h.number != -1 && h.number != number)
+            continue;
+        if (k == CRITICAL && ((h.source && h.source != a.form) || (h.weapon && h.weapon != b.form)))
+            continue;
+        VCall *q = &pending[npending++];
+        *q = (VCall){h.script, id_of(self), n, {a, b, d}};
+        if (k == PLAYER_AV && !(h.flags & 1)) {
+            q->args[1].n = floor(b.n);
+            q->args[2].n = floor(d.n);
+        }
+    }
+    pthread_mutex_unlock(&vmu);
+}
+double fme_call_script_vals(uint32_t, uint32_t, uint32_t, const Val *, int);
+static void vnv_dispatch(void) {
+    pthread_mutex_lock(&vmu);
+    int count = npending;
+    VCall *batch = count ? malloc(count * sizeof *batch) : NULL;
+    if (batch) {
+        memcpy(batch, pending, count * sizeof *batch);
+        npending = 0;
+    }
+    pthread_mutex_unlock(&vmu);
+    if (!batch)
+        return;
+    for (int i = 0; i < count; i++) {
+        VCall *q = batch + i;
+        uint32_t self = q->self ? fx->lookup_form(q->self) : 0;
+        if (q->self && !self)
+            continue;
+        fme_call_script_vals(0, q->script, self, q->args, q->count);
+    }
+    free(batch);
+}
+void fme_quest_event(uint32_t quest, int complete) {
+    if (!(atomic_load(&listeners) & (1u << (complete ? COMPLETE : STOP)))) return;
+    if (quest && FORM_TYPE(quest) == 71)
+        vqueue(complete ? COMPLETE : STOP, 0, quest, -1, 1, vform(quest), vnum(0), vnum(0));
+}
+void fme_perk_event(uint32_t actor, uint32_t perk, int rank) {
+    if (!(atomic_load(&listeners) & (1u << (rank < 0 ? PERK_REMOVE : PERK_ADD)))) return;
+    if (is_actor(actor) && perk && FORM_TYPE(perk) == 86)
+        vqueue(rank < 0 ? PERK_REMOVE : PERK_ADD, actor, perk, -1, rank < 0 ? 1 : 3, vform(perk), vnum(rank - 1),
+               vnum(rank));
+}
+void fme_av_event(uint32_t bp) {
+    if (!(atomic_load(&listeners) & (1u << PLAYER_AV))) return;
+    uint32_t p = player();
+    if (!p || rds32(bp + 8) != p + 0xa4)
+        return;
+    int av = rds32(bp + 12);
+    float old = rdsf(bp + 16), value = rdsf(bp + 20);
+    if (rds32(bp + 4) != 0x880847)
+        value += old;
+    if (floor(old) != floor(value))
+        vqueue(PLAYER_AV, 0, 0, av, 3, vnum(av), vnum(old), vnum(value));
+}
+void fme_process_event(uint32_t actor, int next) {
+    if (!(atomic_load(&listeners) & (1u << PROCESS))) return;
+    if (!is_actor(actor))
+        return;
+    uint32_t proc = rds32(actor + 0x68);
+    if (!proc)
+        return;
+    int old = rds32(proc + 0x28);
+    if (old != next)
+        vqueue(PROCESS, 0, actor, next, 3, vform(actor), vnum(old), vnum(next));
+}
+void fme_action_event(uint32_t actor, uint32_t action) {
+    if (!(atomic_load(&listeners) & (1u << ACTION))) return;
+    uint32_t proc = is_actor(actor) ? rds32(actor + 0x68) : 0;
+    if (proc && action < 0x8000 && rds32(proc + 0x28) == 0 && rds16(proc + 0x2ec) != action)
+        vqueue(ACTION, actor, actor, action, 1, vnum(action), vnum(0), vnum(0));
+}
+void fme_group_event(uint32_t data, uint32_t group) {
+    if (!(atomic_load(&listeners) & (1u << GROUP))) return;
+    uint32_t actor = data ? rds32(data + 4) : 0;
+    if (!is_actor(actor) || group == 255 || (actor == player() && rds32(actor + 0x690) == data))
+        return;
+    vqueue(GROUP, actor, actor, group & 255, 1, vnum(group & 255), vnum(0), vnum(0));
+}
+void fme_ragdoll_event(uint32_t controller) {
+    if (!(atomic_load(&listeners) & (1u << RAGDOLL))) return;
+    uint32_t body = controller ? rds32(controller + 0x58) : 0, node = body ? rds32(body + 0x18) : 0;
+    uint32_t actor = node && rds32(node) == 0x10a8f90 ? rds32(node + 0xcc) : 0;
+    if (is_actor(actor))
+        vqueue(RAGDOLL, actor, actor, -1, 0, vnum(0), vnum(0), vnum(0));
+}
+static void vnv_critical(uint32_t actor, uint32_t hit) {
+    if (!(atomic_load(&listeners) & (1u << CRITICAL))) return;
+    if (rds32(hit + 0x58) & 4)
+        vqueue(CRITICAL, actor, actor, -1, 2, vform(rds32(hit)), vform(rds32(hit + 0x30)), vnum(0));
+}
+
 // name, what it returns (0 number, 1 form, 2 string, 3 array), parameter types (hex: the game's type IDs, +0x80
 // optional), code
+
+// VNV Extended: numeric traits on records in the loaded data handler.
+static int form_kind(uint32_t f, unsigned type) {
+    return ptr_ok(f) && FORM_TYPE(f) == type;
+}
+static uint32_t optional_base(const FMECall *c, uint32_t f) {
+    if (!f && c) f = c->this_obj;
+    if (!ptr_ok(f)) return 0;
+    return FORM_TYPE(f) >= 0x3a && FORM_TYPE(f) <= 0x40 ? rds32(f + 0x20) : f;
+}
+// Sky maintains the target weather and the outgoing weather during a transition.
+static int c_current_weather(const FMECall *c, double *r) {
+    uint32_t sky = rds32(0x11dea20);
+    ret_id(r, sky ? rds32(sky + 0x10) : 0);
+    return 1;
+}
+static int c_outgoing_weather(const FMECall *c, double *r) {
+    uint32_t sky = rds32(0x11dea20);
+    ret_id(r, sky ? rds32(sky + 0x14) : 0);
+    return 1;
+}
+static int c_weather_trait(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t w = a[0].u, i = a[1].u;
+    if (!form_kind(w, 0x35) || i > 20) return 1;
+    if (i < 4) *r = rds8(w + 0x64 + i) / 2550.;
+    else if (i == 4) *r = rds8(w + 0xe0) / 255.;
+    else if (i == 5) *r = rds8(w + 0xe3) / 1000.;
+    else if (i <= 12) *r = rds8(w + 0xde + i) / 255.;
+    else if (i == 13) *r = rds8(w + 0xeb);
+    else if (i == 14) *r = 1000000 * rds8(w + 0xec) + 1000 * rds8(w + 0xed) + rds8(w + 0xee);
+    else *r = rdsf(w + 0xf0 + 4 * (i - 15));
+    return 1;
+}
+static int c_image_trait(const FMECall *c, double *r) {
+    ARGS(3);
+    unsigned i = a[1].u;
+    if (form_kind(a[0].u, 0x53) && i < 33) {
+        int color = (i >= 21 && i <= 23) || (i >= 29 && i <= 31);
+        wrsf(a[0].u + 0x18 + i * 4, color ? a[2].f / 255.f : a[2].f);
+    }
+    return 1;
+}
+static int c_image_mod_trait(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t mod = a[0].u, i = a[1].u;
+    float v = a[2].f;
+    if (!form_kind(mod, 0x54) || i > 67 || !isfinite(v)) return 1;
+    if (i < 3) {
+        const unsigned off[] = {0x24, 0xec, 0xf0};
+        wrsf(mod + off[i], v);
+    } else if (i >= 64) {
+        const unsigned off[] = {0x20, 0xe8, 0x100, 0x101};
+        wrs8(mod + off[i - 64], (int)fmodf(v, 4) & 3);
+    } else {
+        // Update both the interpolator's current value and its first animation key.
+        unsigned off, slot, component = 0;
+        if (i < 47) {
+            off = 0x114 + 0x18 * (i - 3);
+            slot = 0x654 + 4 * (i - 3);
+        } else if (i < 55) {
+            off = 0x534 + 0x24 * ((i - 47) / 4);
+            slot = 0x704 + 4 * ((i - 47) / 4);
+            component = 4 * ((i - 47) % 4);
+            v /= 255.f;
+        } else {
+            off = 0x57c + 0x18 * (i - 55);
+            slot = 0x70c + 4 * (i - 55);
+        }
+        wrsf(mod + off + 12 + component, v);
+        uint32_t key = rds32(mod + slot);
+        if (ptr_ok(key)) wrsf(key + 4 + component, v);
+    }
+    return 1;
+}
+static int c_world_image(const FMECall *c, double *r) {
+    ARGS(2);
+    if (form_kind(a[0].u, 0x41) && (!a[1].u || form_kind(a[1].u, 0x53)))
+        wrs32(a[0].u + 0x44, a[1].u);
+    return 1;
+}
+static int c_global_read(const FMECall *c, double *r) {
+    ARGS(1);
+    if (form_kind(a[0].u, 6)) *r = rdsf(a[0].u + 0x24);
+    return 1;
+}
+static int c_global_write(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t data = rds32(0x11c3f2c);
+    if (!data || !a[0].s[0]) return 1;
+    for (uint32_t n = data + 0xe8; n; n = rds32(n + 4)) {
+        uint32_t f = rds32(n);
+        uint32_t name = form_kind(f, 6) ? rds32(f + 0x18) : 0;
+        if (name && !strcasecmp((const char *)gp(name), a[0].s)) {
+            wrsf(f + 0x24, a[1].f);
+            break;
+        }
+    }
+    return 1;
+}
+static int c_set_karma(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = optional_base(c, a[1].u);
+    if (form_kind(f, 42) || form_kind(f, 43)) wrsf(f + 0x44, (int32_t)a[0].u);
+    return 1;
+}
+static int c_voice_type(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = optional_base(c, a[0].u);
+    if (form_kind(f, 42) || form_kind(f, 43)) ret_id(r, rds32(f + 0x50));
+    return 1;
+}
+static int c_creature_damage(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = optional_base(c, a[1].u);
+    int damage = (int)a[0].u;
+    if (form_kind(f, 43)) wrs16(f + 0x110, damage < 0 ? 0 : damage > 65535 ? 65535 : damage);
+    return 1;
+}
+static int c_hc_threshold(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = a[0].u;
+    if (form_kind(f, 0x5a) || (ptr_ok(f) && FORM_TYPE(f) >= 0x76 && FORM_TYPE(f) <= 0x78))
+        wrs32(f + 0x18, a[1].u);
+    return 1;
+}
+static int c_set_perk_flag(const FMECall *c, double *r) {
+    ARGS(3);
+    const unsigned fields[] = {0x38, 0x3b, 0x3c};
+    if (form_kind(a[0].u, 0x56) && a[1].u < 3) wrs8(a[0].u + fields[a[1].u], !!a[2].u);
+    return 1;
+}
+static int c_set_perk_level(const FMECall *c, double *r) {
+    ARGS(2);
+    if (form_kind(a[0].u, 0x56)) wrs8(a[0].u + 0x39, a[1].u);
+    return 1;
+}
+static int c_get_perk_level(const FMECall *c, double *r) {
+    ARGS(1);
+    if (form_kind(a[0].u, 0x56)) *r = rds8(a[0].u + 0x39);
+    return 1;
+}
+static int c_cell_flag(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t f = a[0].u, bit = a[1].u;
+    if (!form_kind(f, 0x39) || bit > 16) return 1;
+    uint32_t addr = f + (bit < 8 ? 0x24 : 0xdc);
+    unsigned mask = 1u << (bit < 8 ? bit : bit - 8);
+    unsigned flags = bit < 8 ? rds8(addr) : rds32(addr);
+    flags = a[2].u ? flags | mask : flags & ~mask;
+    if (bit < 8) wrs8(addr, flags);
+    else wrs32(addr, flags);
+    return 1;
+}
+static int c_message_flags(const FMECall *c, double *r) {
+    ARGS(2);
+    if (form_kind(a[0].u, 0x62) && a[1].u < 4) wrs8(a[0].u + 0x38, a[1].u);
+    return 1;
+}
+static int c_set_message_time(const FMECall *c, double *r) {
+    ARGS(2);
+    if (form_kind(a[0].u, 0x62)) wrs32(a[0].u + 0x3c, a[1].u);
+    return 1;
+}
+static int c_challenge_type(const FMECall *c, double *r) {
+    ARGS(1);
+    if (form_kind(a[0].u, 0x71)) *r = rds32(a[0].u + 0x54);
+    return 1;
+}
+static int c_challenge_interval(const FMECall *c, double *r) {
+    ARGS(1);
+    if (form_kind(a[0].u, 0x71)) *r = rds32(a[0].u + 0x60);
+    return 1;
+}
+static int c_set_challenge_interval(const FMECall *c, double *r) {
+    ARGS(2);
+    if (form_kind(a[0].u, 0x71)) wrs32(a[0].u + 0x60, a[1].u);
+    return 1;
+}
+static int c_recipe_category(const FMECall *c, double *r) {
+    ARGS(2);
+    if (form_kind(a[0].u, 0x6a) && form_kind(a[1].u, 0x6b)) {
+        wrs32(a[0].u + 0x58, a[1].u);
+        wrs32(a[0].u + 0x30, FORM_ID(a[1].u));
+    }
+    return 1;
+}
+static int c_recipe_outputs(const FMECall *c, double *r) {
+    ARGS(1);
+    if (!form_kind(a[0].u, 0x6a)) return 1;
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    for (uint32_t node = a[0].u + 0x44; node; node = rds32(node + 4)) {
+        uint32_t item = rds32(node);
+        if (!item || !rds32(item + 4)) continue;
+        Val v = vform(rds32(item + 4));
+        fme_arr_push(id, &v);
+    }
+    *r = id;
+    return 1;
+}
+static int c_weapon_item_mod(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t slot = a[1].u - 1;
+    if (form_kind(a[0].u, 0x28) && slot < 3 && (!a[2].u || form_kind(a[2].u, 0x67)))
+        wrs32(a[0].u + 0x350 + 4 * slot, a[2].u);
+    return 1;
+}
+static int c_container_respawn(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = optional_base(c, a[1].u);
+    if (form_kind(f, 0x1b)) wrs8(f + 0x98, (rds8(f + 0x98) & ~2) | (!!a[0].u << 1));
+    return 1;
+}
+static int c_armor_addon(const FMECall *c, double *r) {
+    ARGS(1);
+    *r = form_kind(a[0].u, 0x60);
+    return 1;
+}
+static int c_delay_elapsed(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t script = form_kind(a[0].u, 71) ? rds32(a[0].u + 0x1c) : 0;
+    if (form_kind(script, 0x11)) wrsf(script + 0x38, a[1].f);
+    return 1;
+}
+
+// The first tList node is embedded in its owner. Only the tail nodes and
+// owned payloads may be released through the game's heap.
+static int vlist_prepend(uint32_t head, uint32_t data) {
+    if (rds32(head)) {
+        uint32_t next = fx->alloc(8);
+        if (!next) return 0;
+        wrs32(next, rds32(head));
+        wrs32(next + 4, rds32(head + 4));
+        wrs32(head + 4, next);
+    }
+    wrs32(head, data);
+    return 1;
+}
+static uint32_t vlist_erase(uint32_t prev, uint32_t node) {
+    uint32_t next = rds32(node + 4);
+    fx->free(rds32(node));
+    if (prev) {
+        wrs32(prev + 4, next);
+        fx->free(node);
+        return next;
+    }
+    wrs32(node, next ? rds32(next) : 0);
+    wrs32(node + 4, next ? rds32(next + 4) : 0);
+    if (next) fx->free(next);
+    return next ? node : 0;
+}
+static int base_items(const FMECall *c, double *r, int change) {
+    ARGS(change ? 3 : 2);
+    uint32_t base = optional_base(c, a[change ? 2 : 1].u);
+    uint32_t list = form_kind(base, 27) ? base + 0x34 :
+        (form_kind(base, 42) || form_kind(base, 43)) ? base + 0x68 : 0;
+    if (!list || !a[0].u || (change && (int32_t)a[1].u <= 0)) return 1;
+    uint32_t prev = 0;
+    for (uint32_t n = list; n; prev = n, n = rds32(n + 4)) {
+        uint32_t entry = rds32(n);
+        if (!entry || rds32(entry + 4) != a[0].u) continue;
+        int64_t count = (int32_t)rds32(entry);
+        if (!change) *r = count;
+        else {
+            count += change * (int32_t)a[1].u;
+            if (count <= 0) vlist_erase(prev, n);
+            else if (count <= INT32_MAX) wrs32(entry, count);
+        }
+        return 1;
+    }
+    if (change > 0) {
+        uint32_t entry = fx->alloc(12);
+        if (!entry) return 1;
+        wrs32(entry, a[1].u);
+        wrs32(entry + 4, a[0].u);
+        wrs32(entry + 8, 0);
+        if (!vlist_prepend(list, entry)) fx->free(entry);
+    }
+    return 1;
+}
+static int c_basecount(const FMECall *c, double *r) { return base_items(c, r, 0); }
+static int c_baseadd(const FMECall *c, double *r) { return base_items(c, r, 1); }
+static int c_baseremove(const FMECall *c, double *r) { return base_items(c, r, -1); }
+static int base_rank(const FMECall *c, double *r, int set) {
+    ARGS(2 + set);
+    uint32_t f = optional_base(c, a[1 + set].u);
+    int rank = (int)a[1].u;
+    if (!set) *r = -1;
+    if ((!form_kind(f, 42) && !form_kind(f, 43)) || !form_kind(a[0].u, 8)) return 1;
+    for (uint32_t n = f + 0x5c; n; n = rds32(n + 4)) {
+        uint32_t entry = rds32(n);
+        if (!entry || rds32(entry) != a[0].u) continue;
+        if (set) wrs8(entry + 4, rank < -1 ? -1 : rank);
+        else *r = (int8_t)rds8(entry + 4);
+        return 1;
+    }
+    if (set && rank >= 0) {
+        uint32_t entry = fx->alloc(8);
+        if (entry) {
+            wrs32(entry, a[0].u);
+            wrs32(entry + 4, rank & 255);
+            if (!vlist_prepend(f + 0x5c, entry)) fx->free(entry);
+        }
+    }
+    return 1;
+}
+static int c_base_rank(const FMECall *c, double *r) { return base_rank(c, r, 0); }
+static int c_set_rank(const FMECall *c, double *r) { return base_rank(c, r, 1); }
+static int c_toggle_model(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t f = optional_base(c, a[2].u), prev = 0;
+    if (!form_kind(f, 43) || !*a[0].s) return 1;
+    for (uint32_t n = f + 0x118; n; prev = n, n = rds32(n + 4)) {
+        uint32_t path = rds32(n);
+        if (!path || strcasecmp((const char *)gp(path), a[0].s)) continue;
+        if (!a[1].u) {
+            vlist_erase(prev, n);
+            *r = 1;
+        }
+        return 1;
+    }
+    if (a[1].u) {
+        size_t len = strlen(a[0].s) + 1;
+        uint32_t path = fx->alloc(len);
+        if (path) {
+            memcpy(gp(path), a[0].s, len);
+            if (vlist_prepend(f + 0x118, path)) *r = 1;
+            else fx->free(path);
+        }
+    }
+    return 1;
+}
+static uint32_t level_head(uint32_t f) {
+    return form_kind(f, 0x2c) || form_kind(f, 0x2d) || form_kind(f, 0x34) ? f + 0x34 : 0;
+}
+static int level_contains(uint32_t f, uint32_t target, uint32_t *path, unsigned depth, unsigned *budget) {
+    if (depth == 64) return 0;
+    for (unsigned i = 0; i < depth; i++) if (path[i] == f) return 0;
+    path[depth] = f;
+    for (uint32_t n = level_head(f); n && *budget; n = rds32(n + 4)) {
+        --*budget;
+        uint32_t entry = rds32(n), item = entry ? rds32(entry) : 0;
+        if (item && (item == target || level_contains(item, target, path, depth + 1, budget))) return 1;
+    }
+    return 0;
+}
+static int c_level_has(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t path[64];
+    unsigned budget = 65536;
+    *r = level_contains(a[0].u, a[1].u, path, 0, &budget);
+    return 1;
+}
+static int level_edit(const FMECall *c, double *r, int replace) {
+    ARGS(2 + replace);
+    if (!a[1].u || (replace && !a[2].u)) return 1;
+    uint32_t prev = 0, n = level_head(a[0].u);
+    while (n) {
+        uint32_t entry = rds32(n);
+        if (entry && rds32(entry) == a[1].u) {
+            if (replace) wrs32(entry, a[2].u);
+            else {
+                n = vlist_erase(prev, n);
+                ++*r;
+                continue;
+            }
+        }
+        prev = n;
+        n = rds32(n + 4);
+    }
+    return 1;
+}
+static int c_level_remove(const FMECall *c, double *r) { return level_edit(c, r, 0); }
+static int c_level_replace(const FMECall *c, double *r) { return level_edit(c, r, 1); }
+static int level_at(const FMECall *c, double *r, int argc) {
+    ARGS(argc);
+    unsigned i = 0;
+    for (uint32_t n = level_head(a[0].u); n; n = rds32(n + 4)) {
+        uint32_t entry = rds32(n);
+        if (!entry) continue;
+        if (argc > 1 && a[1].u == i) {
+            if (argc == 3) wrs16(entry + 6, a[2].u);
+            else *r = (int16_t)rds16(entry + 6);
+            return 1;
+        }
+        i++;
+    }
+    if (argc == 1) *r = i;
+    return 1;
+}
+static int c_level_count(const FMECall *c, double *r) { return level_at(c, r, 1); }
+static int c_level_get(const FMECall *c, double *r) { return level_at(c, r, 2); }
+static int c_level_set(const FMECall *c, double *r) { return level_at(c, r, 3); }
+static void set_game_text(uint32_t bs, const char *text) {
+    uint32_t args[] = {gstrdup(text), 0};
+    if (args[0]) {
+        fx->call_this(FNV_BSSTRING_SET, bs, 2, args);
+        gfree(args[0]);
+    }
+}
+static int c_set_objective(const FMECall *c, double *r) {
+    ARGS(22);
+    if (!form_kind(a[0].u, 71)) return 1;
+    for (uint32_t n = a[0].u + 0x4c; n; n = rds32(n + 4)) {
+        uint32_t obj = rds32(n);
+        if (obj && rds32(obj + 4) == a[1].u) {
+            char text[2048];
+            fme_format(text, sizeof text, a[2].s, a + 3, given_args(a, 22) - 3);
+            set_game_text(obj + 8, text);
+            break;
+        }
+    }
+    return 1;
+}
+static int c_ln_name(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = optional_base(c, a[1].u), fn = f ? fme_component(f, "TESFullName") : 0;
+    if (fn) {
+        uint32_t g = gstrdup(a[0].s);
+        fx->call_this(FNV_SET_FULLNAME_ALT, fn, 1, &g);
+        gfree(g);
+    }
+    return 1;
+}
+static int c_value_alt(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = optional_base(c, a[0].u), v = f ? fme_component(f, "TESValueForm") : 0;
+    if (v) *r = (int32_t)rds32(v + 4);
+    return 1;
+}
+
+static uint32_t ref_data(uint32_t ref, unsigned type) {
+    uint32_t x = ref ? extra_of(ref + 0x44, type) : 0;
+    return x ? rds32(x + 12) : 0;
+}
+static int c_marker_rep(const FMECall *c, double *r) {
+    uint32_t m = ref_data(c->this_obj, 0x2c);
+    ret_id(r, m ? rds32(m + 16) : 0);
+    return 1;
+}
+static int c_set_marker_rep(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t m = ref_data(c->this_obj, 0x2c);
+    if (m && (!a[0].u || form_kind(a[0].u, 0x68))) wrs32(m + 16, a[0].u);
+    return 1;
+}
+static int c_marker_name(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t m = ref_data(c->this_obj, 0x2c);
+    if (m) set_game_text(m + 4, a[0].s);
+    return 1;
+}
+static int c_cell_changed(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t p = player(), cell = p ? rds32(p + 0x40) : 0;
+    if (!cell) return 1;
+    for (unsigned i = 0; i < 256; i++) {
+        if (cells[i].cell && (cells[i].script != c->script || cells[i].self != c->this_obj)) continue;
+        *r = cells[i].cell && cells[i].cell != cell;
+        cells[i] = (typeof(cells[0])){c->script, c->this_obj, cell};
+        break;
+    }
+    return 1;
+}
+static int c_merchant(const FMECall *c, double *r) {
+    ret_id(r, ref_data(c->this_obj, 0x3c));
+    return 1;
+}
+static int c_followers(const FMECall *c, double *r) {
+    uint32_t id = 0;
+    for (uint32_t n = ref_data(c->this_obj, 0x1d); n; n = rds32(n + 4)) {
+        if (!rds32(n)) continue;
+        if (!id) id = fme_arr_new(ARR_ARRAY, mod2(c));
+        Val v = vform(rds32(n));
+        fme_arr_push(id, &v);
+    }
+    *r = id;
+    return 1;
+}
+static int c_owner_temp(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t owner = optional_base(c, HAS(0) ? a[0].u : player());
+    if (!form_kind(owner, 8) && !form_kind(owner, 42) && !form_kind(owner, 43)) return 1;
+    uint32_t list = form_kind(a[1].u, 57) ? a[1].u + 0x28 : c->this_obj ? c->this_obj + 0x44 : 0;
+    if (list) {
+        fx->call_this(0x419700, list, 1, &owner);
+        *r = 1;
+    }
+    return 1;
+}
+static uint32_t new_extra(uint32_t ref, uint8_t type, uint32_t vtable, uint32_t data) {
+    uint32_t x = fx->alloc(16);
+    if (!x) return 0;
+    wrs32(x, vtable);
+    wrs32(x + 4, type);
+    wrs32(x + 8, 0);
+    wrs32(x + 12, data);
+    fx->call_this(0x40ff60, ref + 0x44, 1, &x);
+    return x;
+}
+static int c_link_ref(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = c->this_obj, link = a[0].u;
+    if (!f || link == f) return 1;
+    uint32_t x = extra_of(f + 0x44, 0x51);
+    if (x && !link) fx->call_this(0x410020, f + 0x44, 2, (uint32_t[]){x, 1});
+    else if (x) wrs32(x + 12, link);
+    else if (link) new_extra(f, 0x51, 0x1015cc0, link);
+    return 1;
+}
+static int c_locked_out(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = a[1].u ? a[1].u : c->this_obj, state = a[0].u;
+    if (!f || state > 2) return 1;
+    uint32_t base = rds32(f + 0x20), flag = 0x1000;
+    if (form_kind(base, 0x17)) {
+        uint32_t x = extra_of(f + 0x44, 0x50);
+        if (!x && state) x = new_extra(f, 0x50, 0x1015190, rds8(base + 0xa4) << 8);
+        if (!x) return 1;
+        wrs8(x + 12, state);
+        flag = 0x80000000;
+    } else {
+        uint32_t lock = ref_data(f, 0x2a);
+        if (!lock && form_kind(base, 0x1c)) {
+            uint32_t tele = ref_data(f, 0x2b), other = tele ? rds32(tele) : 0;
+            if (other && (lock = ref_data(other, 0x2a))) f = other;
+        }
+        if (!lock && state) {
+            lock = fx->alloc(20);
+            if (!lock) return 1;
+            memset(gp(lock), 0, 20);
+            if (!new_extra(f, 0x2a, 0x101589c, lock)) {
+                fx->free(lock);
+                return 1;
+            }
+        }
+        if (!lock) return 1;
+        wrs32(lock + 12, state);
+    }
+    fx->call_this(rds32(rds32(f) + 0x48), f, 1, &flag);
+    return 1;
+}
+static int c_active_menu(const FMECall *c, double *r) {
+    uint32_t im = rds32(0x11d8a80);
+    *r = 0;
+    if (!im || rds8(im + 12) < 2) return 1;
+    uint32_t active = rds32(im + 0xd0);
+    if (active) *r = rds32(active + 0x20);
+    else {
+        *r = top_menu_id(im);
+        if (*r == 1) {
+            static const unsigned tabs[] = {1002, 1023, 1003, 1035, 1061};
+            *r = 0;
+            for (unsigned i = 0; i < 5; i++) if (rds8(0x11f3479 + tabs[i] - 1002)) {
+                *r = tabs[i];
+                break;
+            }
+        }
+    }
+    return 1;
+}
+static int c_enable_parent(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = c->this_obj, parent = a[0].u;
+    if (f && parent != f) {
+        fx->call_this(0x56aa10, f, 1, &parent);
+        if (parent) fx->call_this(0x41dcd0, parent + 0x44, 1, &f);
+    }
+    return 1;
+}
+// VUI+ declares a custom string trait, then fills it through SetUIStringAlt.
+static int c_inject_component(const FMECall *c, double *r) {
+    ARGS(22);
+    char xml[2048], path[1024];
+    fme_format(xml, sizeof xml, a[1].s, a + 2, given_args(a, 22) - 2);
+    char *start = strchr(xml, '<'), *end = start ? strchr(start, '>') : NULL;
+    if (!end || start[1] != '_' || end - start > 200) return 1;
+    *end = 0;
+    char *close = strstr(end + 1, "</");
+    if (!close || strncmp(close + 2, start + 1, strlen(start + 1)) || close[1 + strlen(start)] != '>') return 1;
+    *close = 0;
+    snprintf(path, sizeof path, "%s/%s", a[0].s, start + 1);
+    *r = fme_ui_put_string(path, end + 1);
+    return 1;
+}
+#include <fnmatch.h>
+static int list_folder(const FMECall *c, double *r, int folders) {
+    ARGS(2);
+    char path[1800];
+    if (strstr(a[0].s, "..") || !*rt_game_dir) return 1;
+    snprintf(path, sizeof path, "%s/Data/%s", rt_game_dir, a[0].s);
+    for (char *p = path; *p; p++) if (*p == '\\') *p = '/';
+    DIR *dir = opendir(path);
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    *r = id;
+    if (!dir) return 1;
+    const char *mask = a[1].s[0] ? a[1].s : "*";
+    struct dirent *entry;
+    while ((entry = readdir(dir))) {
+        char *name = entry->d_name;
+        if (*name == '.' || fnmatch(mask, name, FNM_CASEFOLD)) continue;
+        char full[2200];
+        struct stat st;
+        snprintf(full, sizeof full, "%s/%s", path, name);
+        if (stat(full, &st) || (S_ISDIR(st.st_mode) != 0) != folders) continue;
+        Val v = {.type = V_STR, .s = name};
+        fme_arr_push(id, &v);
+    }
+    closedir(dir);
+    return 1;
+}
+static int c_files_in_folder(const FMECall *c, double *r) { return list_folder(c, r, 0); }
+static int c_folders_in_folder(const FMECall *c, double *r) { return list_folder(c, r, 1); }
+static int read_section(const FMECall *c, double *r, int names) {
+    ARGS(names ? 1 : 3);
+    char file[512];
+    snprintf(file, sizeof file, "%s", a[names ? 0 : 1].s);
+    for (char *p = file; *p; p++) if (*p == '\\') *p = '/';
+    // The keyword runner uses ..\KEYWORDS relative to Data\Config.
+    int sibling = !strncmp(file, "../", 3);
+    char *rel = file + (sibling ? 3 : 0);
+    if (*rel == '/' || strstr(rel, "..")) return 1;
+    if (!*file) {
+        ini_arg(c, "x:y", NULL, 0, file, sizeof file);
+    } else ini_load(file);
+    uint32_t id = fme_arr_new(names ? ARR_ARRAY : ARR_STRINGMAP, mod2(c));
+    for (int i = 0; i < nini; i++) {
+        if (names) {
+            if (strcasecmp(ini[i].file, file)) continue;
+            int j = 0;
+            while (j < i && (strcasecmp(ini[j].file, file) || strcasecmp(ini[j].sec, ini[i].sec))) j++;
+            if (j == i) fme_arr_push(id, &(Val){.type = V_STR, .s = ini[i].sec});
+            continue;
+        }
+        IniVal *v = &ini[i];
+        if (strcasecmp(v->file, file) || strcasecmp(v->sec, a[0].s) || !v->val[0]) continue;
+        Val key = {.type = V_STR, .s = v->key};
+        Val value = a[2].u ? vnum(strtod(v->val, NULL)) : (Val){.type = V_STR, .s = v->val};
+        fme_arr_set(id, &key, &value);
+    }
+    *r = id;
+    return 1;
+}
+static int c_ini_section(const FMECall *c, double *r) { return read_section(c, r, 0); }
+static int c_ini_names(const FMECall *c, double *r) { return read_section(c, r, 1); }
+typedef struct Keyword {
+    struct Keyword *next;
+    char *name;
+    uint32_t *ids;
+    size_t count, cap;
+} Keyword;
+static Keyword *keywords;
+static Keyword *keyword_find(const char *name, int create) {
+    if (!*name) return NULL;
+    for (Keyword *k = keywords; k; k = k->next) if (!strcasecmp(name, k->name)) return k;
+    if (!create) return NULL;
+    Keyword *k = calloc(1, sizeof *k);
+    if (!k) return NULL;
+    k->name = strdup(name);
+    if (!k->name) { free(k); return NULL; }
+    k->next = keywords;
+    return keywords = k;
+}
+static int keyword_contains(Keyword *k, uint32_t id) {
+    if (k && id) for (size_t i = 0; i < k->count; i++) if (k->ids[i] == id) return 1;
+    return 0;
+}
+static void assign_keyword(Keyword *k, uint32_t f, unsigned depth, unsigned *budget) {
+    if (!k || !ptr_ok(f) || depth >= 32 || !*budget) return;
+    --*budget;
+    if (form_kind(f, 85)) {
+        for (uint32_t n = f + 0x18; n && *budget; n = rds32(n + 4))
+            assign_keyword(k, rds32(n), depth + 1, budget);
+        return;
+    }
+    uint32_t id = id_of(optional_base(NULL, f));
+    if (!id || keyword_contains(k, id)) return;
+    if (k->count == k->cap) {
+        size_t cap = k->cap ? 2 * k->cap : 16;
+        uint32_t *ids = realloc(k->ids, cap * sizeof *ids);
+        if (!ids) return;
+        k->cap = cap;
+        k->ids = ids;
+    }
+    k->ids[k->count++] = id;
+}
+static int c_assign_keyword(const FMECall *c, double *r) {
+    ARGS(2);
+    unsigned budget = 65536;
+    assign_keyword(keyword_find(a[1].s, 1), a[0].u, 0, &budget);
+    return 1;
+}
+static int c_has_keyword(const FMECall *c, double *r) {
+    ARGS(2);
+    *r = a[0].u && keyword_contains(keyword_find(a[1].s, 0), id_of(optional_base(c, a[0].u)));
+    return 1;
+}
+static int c_keyword_forms(const FMECall *c, double *r) {
+    ARGS(1);
+    Keyword *k = keyword_find(a[0].s, 0);
+    uint32_t arr = fme_arr_new(ARR_ARRAY, mod2(c));
+    for (size_t i = 0; k && i < k->count; i++) {
+        Val v = {.type = V_FORM, .form = k->ids[i]};
+        fme_arr_push(arr, &v);
+    }
+    *r = arr;
+    return 1;
+}
+// Havok world objects identify their collision owner via a property on the body.
+// Walk its parent nodes to the BSFadeNode carrying the placed reference.
+static int contact_match(uint32_t body, uint32_t target) {
+    if (!ptr_ok(body)) return 0;
+    uint32_t props = rds32(body + 0x78), count = rds32(body + 0x7c);
+    if (!ptr_ok(props) || count > 1024) return 0;
+    for (unsigned i = 0; i < count; i++, props += 16) {
+        uint32_t type = rds32(props), obj = rds32(props + 8);
+        if (type == 0x1267b70 && ptr_ok(obj)) obj = rds32(obj + 8);
+        else if (type != 0x11f4280) continue;
+        for (int d = 0; ptr_ok(obj) && d < 64; d++, obj = rds32(obj + 0x18)) {
+            if (rds32(obj) != 0x10a8f90) continue;
+            uint32_t ref = rds32(obj + 0xcc);
+            if (ref && ref == target) return 1;
+            if (ref && form_kind(target, 85))
+                for (uint32_t n = target + 0x18; n; n = rds32(n + 4)) if (rds32(n) == ref) return 1;
+        }
+    }
+    return 0;
+}
+static int body_contacts(uint32_t body, uint32_t target) {
+    if (!ptr_ok(body)) return 0;
+    if (rds32(body) == 0x10ce15c) {
+        uint32_t items = rds32(body + 0x160), count = rds32(body + 0x164);
+        for (unsigned i = 0; ptr_ok(items) && i < count && i < 4096; i++) {
+            uint32_t cd = rds32(items + 4 * i);
+            if (cd && contact_match(cd - 16, target)) return 1;
+        }
+    } else if (rds8(body + 0x28) == 1) {
+        uint32_t items = rds32(body + 0xac), count = rds16(body + 0xb0);
+        for (unsigned i = 0; ptr_ok(items) && i < count && i < 4096; i++)
+            if (contact_match(rds32(items + 0x30 * i + 8), target)) return 1;
+        items = rds32(body + 0xb4);
+        count = rds32(body + 0xb8);
+        for (unsigned i = 0; ptr_ok(items) && i < count && i < 4096; i++) {
+            uint32_t inst = rds32(items + 4 * i);
+            if (ptr_ok(inst) && contact_match(rds32(inst + 0x14), target)) return 1;
+        }
+    }
+    return 0;
+}
+static int node_contacts(uint32_t node, uint32_t target, unsigned depth) {
+    if (!ptr_ok(node) || depth >= 24) return 0;
+    uint32_t collision = rds32(node + 0x1c), obj = ptr_ok(collision) ? rds32(collision + 16) : 0;
+    if (ptr_ok(obj) && body_contacts(rds32(obj + 8), target)) return 1;
+    uint32_t count, children = ni_children_data(node, &count);
+    for (unsigned i = 0; i < count && i < 256; i++)
+        if (node_contacts(rds32(children + 4 * i), target, depth + 1)) return 1;
+    return 0;
+}
+static uint32_t char_controller(uint32_t ref);
+static int c_contact(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = c->this_obj, target = a[0].u;
+    if (!f || !target) return 1;
+    if (is_actor(f)) {
+        uint32_t ctrl = char_controller(f);
+        if (!ctrl) return 1;
+        *r = !rds8(ctrl + 0x608) && contact_match(rds32(ctrl + 0x60c), target);
+        uint32_t contacts = rds32(ctrl + 0x3b4), count = rds32(ctrl + 0x3b8);
+        for (unsigned i = 0; !*r && ptr_ok(contacts) && i < count && i < 4096; i++)
+            *r = contact_match(rds32(contacts + i * 4), target);
+    } else {
+        uint32_t rs = rds32(f + 0x64), phantom = ptr_ok(rs) ? rds32(rs + 0x18) : 0;
+        *r = (ptr_ok(phantom) && rds32(phantom) == 0x10305dc && body_contacts(rds32(phantom + 8), target))
+             || node_contacts(nif_root(f), target, 0);
+    }
+    return 1;
+}
+static int c_menu_target(const FMECall *c, double *r) {
+    ARGS(1);
+    static const struct { unsigned id, addr, offset; } menus[] = {
+        {1008, 0x11d93f8, 0x74}, {1009, 0x11d9510, 0x80}, {1053, 0x11d8fa4, 0x80},
+        {1075, 0x11d92b8, 0x68}, {1077, 0x11d8e90, 0x60}};
+    for (unsigned i = 0; i < sizeof menus / sizeof *menus; i++) if (menus[i].id == a[0].u) {
+        uint32_t m = rds32(menus[i].addr);
+        if (m) ret_id(r, rds32(m + menus[i].offset));
+    }
+    return 1;
+}
+static int c_recipe_selection(const FMECall *c, double *r) {
+    ret_id(r, rds32(0x11d8e90) ? rds32(0x11d8e94) : 0);
+    return 1;
+}
+static int c_pip_mode(const FMECall *c, double *r) {
+    uint32_t im = rds32(0x11d8a80);
+    *r = im ? rds32(im + 0x4bc) : 0;
+    return 1;
+}
+static int c_poisoned(const FMECall *c, double *r) {
+    *r = 0;
+    if (!is_actor(c->this_obj)) return 1;
+    uint32_t t = c->this_obj + 0x94;
+    for (uint32_t n = fx->call_this(rds32(rds32(t) + 8), t, 0, NULL); n; n = rds32(n + 4)) {
+        if (rds32(n) && rds32(rds32(n) + 0x2c) == 5) {
+            *r = 1;
+            break;
+        }
+    }
+    return 1;
+}
+static int c_debug_mode(const FMECall *c, double *r) {
+    ARGS(1);
+    static const unsigned addr[] = {0x11e07ba, 0x11f1220, 0x11a4880, 0x11c3c0d, 0x11cae44};
+    *r = a[0].u < 5 && rds8(addr[a[0].u]);
+    return 1;
+}
+static int c_combat_pc(const FMECall *c, double *r) {
+    uint32_t p = player();
+    *r = p && rds8(p + 0xdf0) && !rds8(p + 0xdf1);
+    return 1;
+}
+static int c_compass_hostile(const FMECall *c, double *r) {
+    *r = 0;
+    for (uint32_t n = player() ? rds32(player() + 0xd48) : 0; n; n = rds32(n + 4)) {
+        uint32_t target = rds32(n);
+        if (target && rds32(target) == c->this_obj && rds8(target + 4)) {
+            *r = 1;
+            break;
+        }
+    }
+    return 1;
+}
+static int c_attacking(const FMECall *c, double *r) {
+    uint32_t proc = is_actor(c->this_obj) ? rds32(c->this_obj + 0x68) : 0;
+    unsigned action = proc && !rds32(proc + 0x28) ? rds16(proc + 0x2ec) : 0;
+    *r = action >= 2 && action <= 5;
+    return 1;
+}
+static uint32_t char_controller(uint32_t ref) {
+    uint32_t proc = is_actor(ref) ? rds32(ref + 0x68) : 0;
+    return proc && rds32(proc + 0x28) <= 1 ? rds32(proc + 0x138) : 0;
+}
+static int c_tilt(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t ctrl = char_controller(c->this_obj);
+    int axis = a[0].s[0] - 'X';
+    if (ctrl && (axis == 0 || axis == 1)) wrsf(ctrl + 0x550 + axis * 4, a[1].f * (M_PI / 180.));
+    return 1;
+}
+static int c_ground(const FMECall *c, double *r) {
+    static const uint8_t material[32] = {0,7,1,3,2,4,6,6,8,5,0,4,5,4,4,4,9,9,1,0,4,4,9,9,3,9,4,4,9,9,5,5};
+    uint32_t ctrl = char_controller(c->this_obj);
+    unsigned index = ctrl && !(rds8(ctrl + 0x3f0) & 2) ? rds32(ctrl + 0x434) : 32;
+    *r = index < 32 ? material[index] : -1;
+    return 1;
+}
+static int c_get_run(const FMECall *c, double *r) {
+    *r = player() && rds8(player() + 0x651);
+    return 1;
+}
+static int c_set_run(const FMECall *c, double *r) {
+    ARGS(2);
+    if (player() && (int)a[0].u >= 0) {
+        wrs8(player() + 0x651, !!a[0].u);
+        *r = 1;
+    }
+    return 1;
+}
+static int c_clamped_av(const FMECall *c, double *r) {
+    ARGS(1);
+    if (is_actor(c->this_obj) && a[0].u < 77) {
+        fx->call_this(0x66ef50, c->this_obj + 0xa4, 1, &a[0].u);
+        *r = fpop(c);
+    }
+    return 1;
+}
+static int c_lerp(const FMECall *c, double *r) {
+    ARGS(3);
+    *r = a[0].f + (a[1].f - a[0].f) * a[2].f;
+    return 1;
+}
+static int c_aux_array(const FMECall *c, double *r) {
+    ARGS(2);
+    Aux *v = aux_find(c, a[0].s, aux_owner(c, &a[1]), 0);
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    for (int i = 0; v && i < v->n; i++) {
+        AuxVal x = v->v[i];
+        Val item = vnum(x.n);
+        if (x.type == AUX_REF) item = (Val){.type = V_FORM, .form = (uint32_t)x.n};
+        if (x.type == AUX_STR) item = (Val){.type = V_STR, .s = x.s};
+        fme_arr_push(id, &item);
+    }
+    *r = id;
+    return 1;
+}
+
+void fme_vnv_dialog(uint32_t info, uint32_t speaker) {
+    if (!(atomic_load(&listeners) & (1u << DIALOG_TOPIC)) || !form_kind(info, 70)) return;
+    uint32_t topic = rds32(info + 0x50);
+    vqueue(DIALOG_TOPIC, speaker, info, -1, 1, vform(info), vnum(0), vnum(0));
+    if (topic) vqueue(DIALOG_TOPIC, speaker, topic, -1, 1, vform(topic), vnum(0), vnum(0));
+}
+void fme_vnv_stage(uint32_t quest, uint32_t stage) {
+    if ((atomic_load(&listeners) & (1u << QUEST_STAGE)) && form_kind(quest, 71) && stage)
+        vqueue(QUEST_STAGE, 0, quest, rds8(stage), 2, vform(quest), vnum(rds8(stage)), vnum(0));
+}
+void fme_vnv_note(uint32_t note) {
+    if ((atomic_load(&listeners) & (1u << NOTE_ADDED)) && form_kind(note, 49))
+        vqueue(NOTE_ADDED, 0, 0, -1, 1, vform(note), vnum(0), vnum(0));
+}
+// Keep overrides outside the original records. TESDescription::Get returns
+// a guest string. The hook must never hand the game a host pointer.
+static struct { uint32_t desc, text; } descriptions[1024];
+static unsigned ndesc;
+static uint32_t muted_messages[512];
+static unsigned nmuted;
+static void vnv_clear_records(void) {
+    while (ndesc) fx->free(descriptions[--ndesc].text);
+    nmuted = 0;
+}
+uint32_t fme_description_text(uint32_t desc) {
+    for (unsigned i = 0; i < ndesc; i++) if (descriptions[i].desc == desc) return descriptions[i].text;
+    return 0;
+}
+static uint32_t description_component(uint32_t f) {
+    if (!ptr_ok(f)) return 0;
+    if (FORM_TYPE(f) == 49) return rds8(f + 0x7c) == 1 ? rds32(f + 0x6c) : 0;
+    return fme_component(f, "TESDescription");
+}
+static int c_form_desc(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = a[0].u, text = 0, desc = description_component(f);
+    if (form_kind(f, 75)) text = rds32(f + 0x38);
+    else if (desc) {
+        text = fme_description_text(desc);
+        if (!text) {
+            uint32_t args[] = {f, form_kind(f, 49) ? 0x4d414e54u : 0x43534544u};
+            text = fx->call_this(0x482e90, desc, 2, args);
+        }
+    }
+    *r = fme_str_new(ptr_ok(text) ? (char *)gp(text) : "", mod2(c));
+    return 1;
+}
+static int c_set_description(const FMECall *c, double *r) {
+    ARGS(22);
+    uint32_t desc = description_component(a[0].u);
+    if (!desc) return 1;
+    char text[4096];
+    fme_format(text, sizeof text, a[1].s, a + 2, given_args(a, 22) - 2);
+    unsigned i = 0;
+    while (i < ndesc && descriptions[i].desc != desc) i++;
+    if (!*text) {
+        if (i < ndesc) {
+            fx->free(descriptions[i].text);
+            descriptions[i] = descriptions[--ndesc];
+        }
+    } else {
+        if (i == sizeof descriptions / sizeof *descriptions) return 1;
+        size_t len = strlen(text) + 1;
+        uint32_t g = fx->alloc(len);
+        if (!g) return 1;
+        memcpy(gp(g), text, len);
+        if (i < ndesc) fx->free(descriptions[i].text);
+        else ndesc++;
+        descriptions[i] = (typeof(descriptions[0])){desc, g};
+    }
+    *r = 1;
+    return 1;
+}
+int fme_message_disabled(uint32_t f) {
+    for (unsigned i = 0; i < nmuted; i++) if (muted_messages[i] == f) return 1;
+    return 0;
+}
+static int c_disable_message(const FMECall *c, double *r) {
+    ARGS(2);
+    if (!form_kind(a[0].u, 0x62)) return 1;
+    unsigned i = 0;
+    while (i < nmuted && muted_messages[i] != a[0].u) i++;
+    if (a[1].u && i == nmuted && nmuted < 512) muted_messages[nmuted++] = a[0].u;
+    else if (!a[1].u && i < nmuted) muted_messages[i] = muted_messages[--nmuted];
+    return 1;
+}
+
+int fme_stew_val(const FMECall *, double *);
+int fme_read_json(const FMECall *, double *);
+// Read the winning profile INIs once, after the game has loaded the plugin list.
+// Hot hooks use the snapshot, never the filesystem or the script INI cache.
+static const char *const stewie_path = "../NVSE/Plugins/nvse_stewie_tweaks.ini";
+static int path_join_ci(char *out, size_t n, const char *base, const char *want) {
+    DIR *d = opendir(base);
+    if (!d) return 0;
+    struct dirent *e;
+    int ok = 0;
+    while ((e = readdir(d))) {
+        if (!strcasecmp(e->d_name, want)) {
+            snprintf(out, n, "%s/%s", base, e->d_name);
+            ok = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return ok;
+}
+static void ini_load_stewie(void) {
+    ini_load(stewie_path);
+    if (stewie_overrides_loaded) return;
+    stewie_overrides_loaded = 1;
+    char dir[1500];
+    snprintf(dir, sizeof dir, "%s/Data/NVSE/Plugins/Tweaks/INIs", rt_game_dir);
+    DIR *d = opendir(dir);
+    if (!d) {
+        char p1[1500], p2[1500], p3[1500], p4[1500];
+        if (!path_join_ci(p1, sizeof p1, rt_game_dir, "Data")) return;
+        if (!path_join_ci(p2, sizeof p2, p1, "NVSE")) return;
+        if (!path_join_ci(p3, sizeof p3, p2, "Plugins")) return;
+        if (!path_join_ci(p4, sizeof p4, p3, "Tweaks")) return;
+        if (!path_join_ci(dir, sizeof dir, p4, "INIs")) return;
+        d = opendir(dir);
+        if (!d) return;
+    }
+    char *names[256];
+    int nn = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) && nn < 256) {
+        size_t l = strlen(e->d_name);
+        if (l > 4 && !strcasecmp(e->d_name + l - 4, ".ini")) names[nn++] = strdup(e->d_name);
+    }
+    closedir(d);
+    for (int i = 1; i < nn; i++) {
+        char *k = names[i];
+        int j = i - 1;
+        while (j >= 0 && strcasecmp(names[j], k) > 0) { names[j + 1] = names[j]; j--; }
+        names[j + 1] = k;
+    }
+    for (int i = 0; i < nn; i++) {
+        char full[1700];
+        snprintf(full, sizeof full, "%s/%s", dir, names[i]);
+        ini_load_file_into(stewie_path, full);
+        free(names[i]);
+    }
+}
+static double tweak_number(const char *file, const char *section, const char *key, double fallback) {
+    IniVal *v = ini_find(file, section, key, 0);
+    if (!v) return fallback;
+    char *end;
+    double x = strtod(v->val, &end);
+    return end != v->val && isfinite(x) ? x : fallback;
+}
+int fme_vats_lag, fme_weapon_timer, fme_muzzle_light, fme_vats_cancel;
+int fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake;
+int fme_fast_hacking, fme_fast_save, fme_fast_dialog, fme_fast_lockpick;
+int fme_hide_harmless, fme_kill_source, fme_blast_direction, fme_real_hold;
+float fme_light_interval;
+_Atomic int fme_zlib_update;
+int fme_alpha_blend, fme_tex_effect, fme_patch_particles;
+
+void fme_load_native_fixes(void) {
+    ini_load_stewie();
+#define OPTION(key) (tweak_number(stewie_path, "Tweaks", key, 0) != 0)
+    fme_vats_cancel = OPTION("bLessRestrictiveVATSMenu");
+    fme_fast_hacking = OPTION("bFasterHackingTransition");
+    fme_fast_save = OPTION("bFasterSaveMenuClose");
+    fme_fast_dialog = OPTION("bDecreasedDialogueClickDelay");
+    fme_fast_lockpick = OPTION("bFasterEnterLockpickMenu");
+    fme_hide_harmless = OPTION("bHideGrenadeIndicatorForNoDamageExplosions");
+    fme_kill_source = OPTION("bFixKillChallengeSourceWeapon");
+    fme_blast_direction = OPTION("bExplosionKnockbackDirectionFix");
+    fme_real_hold = OPTION("bPipboyLightAndHolsteringIgnoreTimescale");
+    double interval = tweak_number(stewie_path, "Detection Light Timer", "fIntervalTimer", .25);
+    fme_light_interval = OPTION("bMoreFrequentNPCLightUpdates") && interval > 0 && interval <= 60 ? interval : 0;
+#undef OPTION
+    // Existing Wabbajack profiles omit native-only archives. Recognize the
+    // Base plugin combination, with per-feature overrides in Data/Config.
+    uint32_t dh = rds32(0x11c3f2c);
+    int base = dh && rds32(dh + 0x218) && plugin_loaded("ML Utilities Checker.esm") &&
+               plugin_loaded("d20Fixes.esm") && plugin_loaded("d20Consistency.esm");
+    const char *file = "MacBethVNV.ini";
+    ini_load(file);
+    fme_weapon_timer = tweak_number(file, "Fixes", "FastWeaponLagFix", base) != 0;
+    fme_vats_lag = tweak_number(file, "Fixes", "VATSLagFix", base) != 0;
+    fme_muzzle_light = tweak_number(file, "Fixes", "MuzzleFlashLightFix", base) != 0;
+    fme_external_emittance = tweak_number(file, "Fixes", "ExternalEmittanceFix", base) != 0;
+    fme_dof_fix = tweak_number(file, "Fixes", "DepthOfFieldFix", base) != 0;
+    fme_actor_cause = tweak_number(file, "Fixes", "ActorCauseSaveBloatFix", base) != 0;
+    fme_viewmodel_shake = tweak_number(file, "Fixes", "ViewmodelShakeFix", base) != 0;
+    fme_zlib_update = tweak_number(file, "Fixes", "zlibUpdate", base) != 0;
+    int alpha = tweak_number(file, "Fixes", "AlphaFixes", base) != 0;
+    const char *fart = "../NVSE/Plugins/FART.ini";
+    if (alpha) ini_load(fart);
+    fme_alpha_blend = alpha && tweak_number(fart, "Main", "bAlphaBlendFix", 1) != 0;
+    fme_tex_effect = alpha && tweak_number(fart, "Main", "bTexEffectFix", 1) != 0;
+    fme_patch_particles = alpha && tweak_number(fart, "Main", "bForcePatchParticles", 1) != 0;
+    if (base || alpha || fme_zlib_update)
+        fx->log("native fixes: zlib %d, alpha blend %d, texture effects %d, particles %d",
+                (int)fme_zlib_update, fme_alpha_blend, fme_tex_effect, fme_patch_particles);
+    if (base || fme_weapon_timer || fme_vats_lag || fme_muzzle_light || fme_external_emittance || fme_dof_fix || fme_actor_cause || fme_viewmodel_shake)
+        fx->log("native fixes: weapon timer %d, VATS lag %d, muzzle light %d, NPC light %.3f s, real-time holds %d, VATS cancel %d, external emittance %d, DoF %d, ActorCause %d, viewmodel %d",
+                fme_weapon_timer, fme_vats_lag, fme_muzzle_light, fme_light_interval, fme_real_hold, fme_vats_cancel,
+                fme_external_emittance, fme_dof_fix, fme_actor_cause, fme_viewmodel_shake);
+}
+
+// NiAlphaProperty explicitly requests blending with bit 0. A mesh with
+// shader flag 3 suppresses the material alpha test, but can still fade.
+int fme_blend_required(uint32_t shader, uint32_t alpha) {
+    if (!ptr_ok(shader)) return 0;
+    return (ptr_ok(alpha) && (rds16(alpha + 0x18) & 1)) ||
+           (!(rds32(shader + 0x24) & 8) && rdsf(shader + 0x28) < 1.f) ||
+           rdsf(shader + 0x2c) < 1.f;
+}
+
+// The active render pass points to its geometry. Skip transparency
+// multisampling for texture effects and NiParticles only.
+int fme_suppress_tmsaa(void) {
+    if (!fme_tex_effect && !fme_patch_particles) return 0;
+    uint32_t pass = rds32(0x11f91e0), geometry = ptr_ok(pass) ? rds32(pass) : 0;
+    if (!ptr_ok(geometry)) return 0;
+    uint32_t shader = rds32(geometry + 0xa8);
+    if (fme_tex_effect && ptr_ok(shader) && (rds32(shader + 0x24) & (1u << 22))) return 1;
+    uint32_t vt = rds32(geometry), particles = ptr_ok(vt) ? rds32(vt + 0x30) : 0;
+    return fme_patch_particles && particles && fx->call_this(particles, geometry, 0, NULL) != 0;
+}
+
+// Retain both translations, in local and world space. The engine updates
+// the node immediately after centering it and again after restoration.
+static _Thread_local struct {
+    uint32_t node, local[3], world[3];
+} viewmodel;
+
+int fme_center_viewmodel(uint32_t node) {
+    if (!fme_viewmodel_shake || !ptr_ok(node) || viewmodel.node || !rds8(0x11de9d1)) return 0;
+    viewmodel.node = node;
+    for (int i = 0; i < 3; i++) {
+        viewmodel.local[i] = rds32(node + 0x58 + 4*i);
+        viewmodel.world[i] = rds32(node + 0x8c + 4*i);
+        wrs32(node + 0x58 + 4*i, 0);
+        wrs32(node + 0x8c + 4*i, 0);
+    }
+    return 1;
+}
+
+int fme_align_viewmodel(uint32_t node) {
+    if (!node || viewmodel.node != node) return 0;
+    uint32_t pc = rds32(0x11dea3c), scene = rds32(0x11dea0c);
+    uint32_t eye = ptr_ok(pc) ? rds32(pc + 0xe34) : 0;
+    uint32_t camera = ptr_ok(scene) ? rds32(scene + 0xa0) : 0;
+    if (ptr_ok(eye) && ptr_ok(camera) && !rds32(0x11f2258) &&
+        !(fx->call_this(0x8a8870, pc, 0, NULL) & 0xff)) {
+        for (int i = 0; i < 12; i += 4) wrs32(camera + 0x8c + i, rds32(eye + 0x8c + i));
+    }
+    return 1;
+}
+
+void fme_restore_viewmodel(uint32_t node) {
+    if (!node || viewmodel.node != node) return;
+    for (int i = 0; i < 3; i++) {
+        wrs32(node + 0x58 + 4*i, viewmodel.local[i]);
+        wrs32(node + 0x8c + 4*i, viewmodel.world[i]);
+    }
+    viewmodel.node = 0;
+}
+
+// The engine already consumed the variable-length count. Advance only over
+// complete ActorCause entries in the current BGSLoadGameBuffer chunk. If the
+// layout can't be verified, leave both the count and cursor to the engine.
+uint32_t fme_actor_cause_count(uint32_t buffer, uint32_t count) {
+    if (!fme_actor_cause || !count || !ptr_ok(buffer)) return count;
+    uint32_t manager = rds32(0x11ddf38);
+    if (!ptr_ok(manager)) return count;
+    uint32_t stride = rds8(manager + 0x248) < 8 ? 40 : 42;
+    uint32_t end = rds32(buffer + 8), pos = rds32(buffer + 12);
+    if (pos > end || count > (end - pos) / stride) return count;
+    wrs32(buffer + 12, pos + count * stride);
+    return 0;
+}
+
+// The secondary BSTimer at HUDMainMenu+0x224 is used by the weapon HUD.
+// The main BSTimer and the other menu timers keep their original pacing.
+int fme_weapon_timer_site(uint32_t timer) {
+    if (!fme_weapon_timer) return 0;
+    uint32_t hud = rds32(0x11d96c0);
+    return ptr_ok(hud) && timer == hud + 0x224;
+}
+
+int fme_vats_refresh(uint32_t menu) {
+    return ptr_ok(menu) && rds8(menu + 0xf8);
+}
+
+void fme_sync_muzzle_light(uint32_t flash) {
+    if (!fme_muzzle_light || !ptr_ok(flash)) return;
+    uint32_t light = rds32(flash + 0x10);
+    if (!ptr_ok(light)) return;
+    // NiAVObject's application-culled bit is the inverse of flash activity.
+    uint8_t flags = rds8(light + 0x30);
+    wrs8(light + 0x30, (flags & ~1u) | !rds8(flash));
+}
+
+// External emittance. Keep the climate's explicit weather when possible.
+// During a transition only reuse the saved pointer if Sky still owns it.
+uint32_t fme_emittance_weather(uint32_t weather) {
+    if (weather) return emittance_weather = weather;
+    uint32_t sky = rds32(0x11dea20);
+    uint32_t current = ptr_ok(sky) ? rds32(sky + 0x10) : 0;
+    if (!emittance_weather) emittance_weather = current;
+    return current;
+}
+
+int fme_emittance_colors(uint32_t sky, uint32_t args) {
+    uint32_t out = rds32(args), weather = rds32(args + 4);
+    uint32_t from = rds32(args + 16), to = rds32(args + 20);
+    if (!ptr_ok(out) || !ptr_ok(weather) || !ptr_ok(sky) || !ptr_ok(from) || !ptr_ok(to)) return 0;
+    uint32_t i = rds32(from), j = rds32(to);
+    if (i >= 6 || j >= 6) return 0;
+    if (!emittance_weather) emittance_weather = weather;
+    uint32_t other = emittance_weather == rds32(sky + 0x10) || emittance_weather == rds32(sky + 0x14)
+                     ? emittance_weather : weather;
+    // TESWeather color group 4 contains six packed time-of-day colors.
+    wrs32(out,      rds32(weather + 0x168 + 4*i));
+    wrs32(out + 4,  rds32(weather + 0x168 + 4*j));
+    wrs32(out + 8,  rds32(other + 0x168 + 4*i));
+    wrs32(out + 12, rds32(other + 0x168 + 4*j));
+    return 1;
+}
+
+int fme_emittance_material(uint32_t shader, uint32_t material) {
+    if (!ptr_ok(shader) || !(rds32(shader + 0x24) & 0x20000000)) return 0;
+    uint32_t sky = rds32(0x11dea20);
+    float slot = truncf(rdsf(shader + 0x30));
+    if (!ptr_ok(sky) || !isfinite(slot) || (slot < 0 && !ptr_ok(material))) return 0;
+    // A negative sky color index applies the material's emissive multiplier.
+    float scale = slot < 0 ? rdsf(material + 0x40) : 1.f;
+    uint32_t rgb = sky + 0x3c + 12 * (uint32_t)fminf(fabsf(slot), 9.f);
+    for (unsigned i = 0; i < 12; i += 4) wrsf(0x1202010 + i, scale * rdsf(rgb + i));
+    wrsf(0x120201c, fminf(rdsf(shader + 0x28), 1.f));
+    return 1;
+}
+
+// Use the game's own image-space renderer. The two hooks in the frame
+// renderer move DoF ahead of the viewmodel, then disable the duplicate pass.
+void fme_render_dof(uint32_t renderer, uint32_t args) {
+    if (!rds8(0x12023d4)) return;
+    uint32_t targets[] = {rds32(args), rds32(args + 4)};
+    fx->call_this(0x875e40, renderer, 2, targets);
+    uint32_t manager = rds32(0x11f91ac);
+    if (!manager) return;
+    uint32_t effect[] = {4, rds32(0x11f4748), targets[1], targets[1], 0, 1};
+    fx->call_this(0xb97550, manager, 6, effect);
+}
+
+void fme_render_image_space(uint32_t renderer, uint32_t args) {
+    uint32_t pass[] = {rds32(args), rds32(args + 4), rds32(args + 8), rds32(args + 12)};
+    uint8_t enabled = rds8(0x12023d4);
+    wrs8(0x12023d4, 0);
+    fx->call_this(0x875fd0, renderer, 4, pass);
+    wrs8(0x12023d4, enabled);
+}
+
+double fme_hold_elapsed(double total, float delta, float scale) {
+    if (!fme_real_hold || !(scale > 0) || !isfinite(scale)) return total;
+    double adjusted = total - delta + (double)delta / scale;
+    return isfinite(adjusted) && adjusted <= 3.402823466e38 ? adjusted : total;
+}
+
+uint32_t fme_hit_weapon(uint32_t victim) {
+    if (!fme_kill_source || !ptr_ok(victim)) return 0;
+    uint32_t process = rds32(victim + 0x68);
+    if (!ptr_ok(process) || rds32(process + 0x28) > 1) return 0;
+    uint32_t hit = rds32(process + 0x240);
+    return ptr_ok(hit) ? rds32(hit + 0x30) : 0;
+}
+
+double fme_tweak_value(char *key) {
+    char *section = strchr(key, ':');
+    if (!section) return 0;
+    *section++ = 0;
+    const char *file = stewie_path;
+    ini_load_stewie();
+    IniVal *v = ini_find(file, section, key, 0);
+    return v ? strtod(v->val, NULL) : 0;
+}
+static int c_move_cell(const FMECall *c, double *r) {
+    ARGS(4);
+    uint32_t f = c->this_obj, cell = a[0].u;
+    if (form_kind(cell, 65)) cell = rds32(cell + 0x38);
+    if (!f || !form_kind(cell, 57)) return 1;
+    uint32_t pos = fx->alloc(12);
+    if (!pos) return 1;
+    for (unsigned i = 0; i < 3; i++) wrsf(pos + 4 * i, a[i + 1].f);
+    fx->call_this(0x575830, f, 1, &pos);
+    fx->free(pos);
+    if (cell != rds32(f + 0x40)) fx->call(0x573800, 3, (uint32_t[]){f, cell, rds32(cell + 0xc0)});
+    *r = 1;
+    return 1;
+}
+static uint32_t high_proc(uint32_t actor) {
+    uint32_t p = is_actor(actor) ? rds32(actor + 0x68) : 0;
+    return p && !rds32(p + 0x28) ? p : 0;
+}
+static int c_play_idle(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t proc = high_proc(c->this_obj), idle = a[0].u;
+    uint32_t anim = proc ? rds32(proc + 0x1c0) : 0;
+    if (anim && form_kind(idle, 72))
+        fx->call_this(0x497f20, anim, 4, (uint32_t[]){idle, c->this_obj, rds8(idle + 0x38) & 63, 3});
+    return 1;
+}
+static int c_travel_ref(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t actor = c->this_obj, proc = high_proc(actor), target = a[0].u;
+    if (!proc || !target || rds32(actor + 0x108) == 3 || rds32(actor + 0x108) == 5) return 1;
+    uint32_t from = rds32(actor + 0x40), to = rds32(target + 0x40);
+    if (!from || !to || (from != to && ((rds8(from + 0x24) & 1) || rds32(from + 0xc0) != rds32(to + 0xc0)))) return 1;
+    uint32_t vt = rds32(proc), current = fx->call_this(rds32(vt + 0x27c), proc, 0, NULL);
+    if (current && rds8(current + 0x20) == 0x1a) return 1;
+    uint32_t pkg = fx->alloc(0x8c);
+    if (!pkg) return 1;
+    fx->call_this(0x9ed030, pkg, 0, NULL);
+    fx->call_this(0x9ed0d0, pkg, 3, (uint32_t[]){actor, 0, target});
+    for (unsigned i = 0; i < 12; i += 4) wrs32(pkg + 0x80 + i, rds32(target + 0x30 + i));
+    wrs32(pkg + 0x18, 0x30);
+    uint32_t flags = (1u << 18) | (1u << 19) | (1u << 26);
+    if (a[1].u & 1) flags |= 1u << 13;
+    if (a[1].u & 2) flags |= 1u << 17;
+    wrs32(pkg + 0x1c, rds32(pkg + 0x1c) | flags);
+    fx->call_this(rds32(vt + 0x28), proc, 0, NULL);
+    fx->call_this(rds32(rds32(actor) + 0x2f4), actor, 3, (uint32_t[]){pkg, 1, 1});
+    return 1;
+}
+static int c_push_away(const FMECall *c, double *r) {
+    ARGS(5);
+    uint32_t actor = c->this_obj, proc = high_proc(actor);
+    if (!proc) return 1;
+    fx->call_this(0x66ef50, actor + 0xa4, 1, (uint32_t[]){10});
+    float scale = 10 * fpop(c) * rdsf(0x11cea6c) + rdsf(0x11ce664);
+    float offset = rdsf(0x11cf9c0);
+    float force = (a[0].f * rdsf(0x11cfa20) + (signbit(a[0].f) ? -offset : offset)) * scale;
+    uint32_t args[5] = {actor, 0, 0, 0, fbits(force)};
+    for (unsigned i = 0; i < 3; i++)
+        args[i + 1] = fbits(a[i + 1].f + (a[4].u ? 0 : rdsf(actor + 0x30 + 4 * i)));
+    fx->call_this(rds32(rds32(proc) + 0x418), proc, 5, args);
+    return 1;
+}
+static int c_detecting(const FMECall *c, double *r) {
+    uint32_t actor = c->this_obj, proc = high_proc(actor), arr = 0;
+    *r = 0;
+    if (!proc) return 1;
+    int pc = actor == player();
+    uint32_t pm = 0x11e0e80, objects = rds32(pm + 8), i = rds32(pm + 0x14), end = rds32(pm + 0x24);
+    if (pc && (!objects || end > rds16(pm + 12))) return 1;
+    uint32_t n = pc ? 0 : rds32(proc + 0x260);
+    while (pc ? i < end : n != 0) {
+        uint32_t target, data;
+        if (pc) {
+            target = rds32(objects + i++ * 4);
+            uint32_t p = high_proc(target);
+            if (!p || target == actor) continue;
+            data = fx->call_this(rds32(rds32(p) + 0x504), p, 2, (uint32_t[]){actor, 0});
+        } else {
+            data = rds32(n);
+            target = data ? rds32(data) : 0;
+            n = rds32(n + 4);
+        }
+        if (!data || !target || (int32_t)rds32(data + 8) <= 0) continue;
+        uint32_t state = rds32(target + 0x108);
+        if (state == 1 || state == 2) continue;
+        if (!arr) arr = fme_arr_new(ARR_ARRAY, mod2(c));
+        Val v = vform(target);
+        fme_arr_push(arr, &v);
+    }
+    *r = arr;
+    return 1;
+}
+static int c_toggle_sneak(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t p = player(), proc = high_proc(p), mover = p ? rds32(p + 0x190) : 0;
+    if (!proc || !mover || rds32(p + 0x108) || rds32(p + 0x1ac) ||
+        (rds8(p + 0x680) & 0x40) || rds8(proc + 0x13c)) return 1;
+    uint32_t flags = rds32(mover + 0x94);
+    if (!!(flags & 0x400) == !!a[0].u) return 1;
+    flags ^= 0x400;
+    fx->call_this(rds32(rds32(mover) + 12), mover, 1, &flags);
+    fx->call_this(0x93ab30, p, 1, (uint32_t[]){a[0].u ? 10 : 11});
+    return 1;
+}
+static double ease_in(const char *name, double t) {
+    if (!strcasecmp(name, "quad")) return t * t;
+    if (!strcasecmp(name, "cubic")) return t * t * t;
+    if (!strcasecmp(name, "quart")) return t * t * t * t;
+    if (!strcasecmp(name, "quint")) return t * t * t * t * t;
+    if (!strcasecmp(name, "sine")) return 1 - cos(t * M_PI_2);
+    if (!strcasecmp(name, "expo")) return t == 0 ? 0 : exp2(10 * (t - 1));
+    if (!strcasecmp(name, "circ")) return 1 - sqrt(1 - t * t);
+    return !strcasecmp(name, "linear") ? t : NAN;
+}
+static double easing(double t, const char *curve, unsigned mode) {
+    double y = NAN;
+    if (mode == 0) y = ease_in(curve, t);
+    if (mode == 1) y = 1 - ease_in(curve, 1 - t);
+    if (mode == 2) y = t < .5 ? ease_in(curve, 2*t) / 2 : 1 - ease_in(curve, 2-2*t) / 2;
+    return isfinite(y) ? y : -1;
+}
+static int c_easing(const FMECall *c, double *r) {
+    ARGS(3);
+    *r = easing(a[0].f, a[1].s, a[2].u);
+    return 1;
+}
+static int c_easing_alt(const FMECall *c, double *r) {
+    static const char *const names[] = {"sine", "quad", "cubic", "quart", "quint", "circ", "expo"};
+    ARGS(3);
+    *r = a[1].u < sizeof names / sizeof *names ? easing(a[0].f, names[a[1].u], a[2].u) : -1;
+    return 1;
+}
+
+typedef struct {
+    uint32_t owner, flags;
+    uint8_t mod;
+    double remaining, duration;
+    char name[128];
+} VTimer;
+typedef struct {
+    uint32_t script, owner;
+    uint8_t mod;
+    char name[256];
+} VCallback;
+static VTimer timers[256];
+static VCallback update_handlers[128], timer_handlers[128], click_handlers[128];
+static unsigned nupdates, ntimers, ntimer_handlers, nclick_handlers, controls_down;
+static void vnv_clear_callbacks(void) {
+    ntimers = 0;
+    controls_down = 0;
+}
+static int register_named(VCallback *handlers, unsigned *count, VCallback cb, int enable) {
+    unsigned i = 0;
+    for (; i < *count; i++) {
+        VCallback *h = &handlers[i];
+        if (cb.script == h->script && cb.owner == h->owner && cb.mod == h->mod && !strcasecmp(cb.name, h->name)) break;
+    }
+    if (enable && i == *count && i < 128) handlers[(*count)++] = cb;
+    else if (!enable && i < *count) handlers[i] = handlers[--*count];
+    return i < 128;
+}
+static int timer_register(const FMECall *c, double *r, int update) {
+    ARGS(4);
+    if (!form_kind(a[1].u, 17) || !a[2].s[0]) return 1;
+    VCallback cb = {id_of(a[1].u), id_of(a[3].u), aux_mod(c, a[2].s)};
+    snprintf(cb.name, sizeof cb.name, "%s", a[2].s);
+    *r = register_named(update ? update_handlers : timer_handlers, update ? &nupdates : &ntimer_handlers, cb, a[0].u);
+    return 1;
+}
+static int c_timer_handler(const FMECall *c, double *r) { return timer_register(c, r, 0); }
+static int c_timer_update(const FMECall *c, double *r) { return timer_register(c, r, 1); }
+static void timer_fire(VTimer timer) {
+    Val args[] = {{.type = V_STR, .s = timer.name}, {.type = V_FORM, .form = timer.owner}};
+    for (unsigned i = 0; i < ntimer_handlers; i++) {
+        VCallback cb = timer_handlers[i];
+        if (cb.mod != timer.mod || (cb.owner && cb.owner != timer.owner) || strcasecmp(cb.name, timer.name)) continue;
+        fme_call_script_vals(0, cb.script, 0, args, 2);
+    }
+}
+static int aux_timer(const FMECall *c, double *r, unsigned argc, int query) {
+    ARGS(argc);
+    uint32_t f = a[argc - 1].u, owner = id_of(f ? f : c->this_obj ? c->this_obj : player());
+    if (argc == 2) *r = -1;
+    if (!owner || !*a[0].s || strlen(a[0].s) >= sizeof timers[0].name) return 1;
+    uint8_t mod = aux_mod(c, a[0].s);
+    unsigned i = 0;
+    for (; i < ntimers; i++)
+        if (timers[i].owner == owner && timers[i].mod == mod && !strcasecmp(timers[i].name, a[0].s)) break;
+    if (argc == 4) {
+        double t = HAS(1) ? a[1].f : -1;
+        if (i == ntimers && (i >= 256 || t < 0)) return 1;
+        VTimer *timer = &timers[i];
+        if (i == ntimers) {
+            *timer = (VTimer){.owner = owner, .mod = mod, .flags = 7};
+            strcpy(timer->name, a[0].s);
+            ntimers++;
+        }
+        if (HAS(2)) timer->flags = a[2].u;
+        if (t >= 0) timer->duration = t;
+        timer->remaining = timer->duration;
+        *r = 1;
+    } else if (i < ntimers) {
+        if (argc == 2) *r = query == 1 ? timers[i].duration - timers[i].remaining :
+                             query == 2 ? timers[i].duration : timers[i].remaining;
+        else {
+            VTimer stopped = timers[i];
+            timers[i] = timers[--ntimers];
+            if (a[1].u) timer_fire(stopped);
+            *r = 1;
+        }
+    }
+    return 1;
+}
+static int c_timer_start(const FMECall *c, double *r) { return aux_timer(c, r, 4, 0); }
+static int c_timer_stop(const FMECall *c, double *r) { return aux_timer(c, r, 3, 0); }
+static int c_elapsed(const FMECall *c, double *r) { return aux_timer(c, r, 2, 1); }
+static int c_duration(const FMECall *c, double *r) { return aux_timer(c, r, 2, 2); }
+static int c_timer_left(const FMECall *c, double *r) { return aux_timer(c, r, 2, 0); }
+static int c_click_handler(const FMECall *c, double *r) {
+    ARGS(3);
+    if (!form_kind(a[0].u, 17) || !*a[2].s) return 1;
+    VCallback cb = {.script = id_of(a[0].u)};
+    snprintf(cb.name, sizeof cb.name, "%s", a[2].s);
+    *r = register_named(click_handlers, &nclick_handlers, cb, a[1].u);
+    return 1;
+}
+void fme_vnv_click(uint32_t menu, uint32_t id, uint32_t tile) {
+    if (!tile || !menu || !nclick_handlers) return;
+    char name[256] = "";
+    if (rds32(tile + 0x20)) snprintf(name, sizeof name, "%s", (char *)gp(rds32(tile + 0x20)));
+    Val args[] = {vnum(rds32(menu + 0x20)), vnum(id), {.type = V_STR, .s = name}};
+    for (unsigned i = 0; i < nclick_handlers; i++) {
+        uint32_t filter = ui_tile(click_handlers[i].name), t = tile;
+        if (!filter) continue;
+        for (int depth = 0; t && depth < 64; depth++, t = rds32(t + 0x28))
+            if (t == filter) {
+                fme_call_script_vals(0, click_handlers[i].script, 0, args, 3);
+                break;
+            }
+    }
+}
+void fme_vnv_settings(void) {
+    if (atomic_load(&listeners) & (1u << SETTINGS_UPDATE))
+        vqueue(SETTINGS_UPDATE, 0, 0, -1, 0, vnum(0), vnum(0), vnum(0));
+}
+static void timer_tick(double dt, double scaled, int menu) {
+    // Remove expired timers before callbacks, which may restart a timer by name.
+    // A callback can insert, remove or restart a timer.
+    if (nupdates) {
+        VTimer snapshot[256];
+        unsigned count = ntimers;
+        memcpy(snapshot, timers, count * sizeof *timers);
+        for (unsigned i = 0; i < count; i++) {
+            VTimer *t = snapshot + i;
+            if ((t->flags & 32) || !(t->flags & (menu ? 1 : 2))) continue;
+            double delta = t->flags & (menu ? 64 : 1024) ? dt : scaled;
+            Val args[] = {{.type = V_STR, .s = t->name}, {.type = V_FORM, .form = t->owner}, vnum(delta)};
+            for (unsigned j = 0; j < nupdates; j++) {
+                VCallback cb = update_handlers[j];
+                if (cb.mod == t->mod && (!cb.owner || cb.owner == t->owner) && !strcasecmp(cb.name, t->name))
+                    fme_call_script_vals(0, cb.script, 0, args, 3);
+            }
+        }
+    }
+    VTimer expired[256];
+    unsigned n = 0;
+    for (unsigned i = 0; i < ntimers;) {
+        VTimer *t = &timers[i];
+        uint32_t flags = t->flags;
+        i++;
+        if ((flags & 32) || !(flags & (menu ? 1 : 2))) continue;
+        double elapsed = flags & (menu ? 64 : 1024) ? dt : scaled;
+        t->remaining -= flags & 4 ? elapsed : 1;
+        if (t->remaining > 0) continue;
+        expired[n++] = *t;
+        if (flags & 16) t->remaining = t->duration;
+        else timers[--i] = timers[--ntimers];
+    }
+    for (unsigned i = 0; i < n; i++) timer_fire(expired[i]);
+}
+static void poll_menu_selection(int menu);
+static void vnv_refresh_nodes(void);
+static void vnv_tick(double dt, int menu) {
+    vnv_refresh_nodes();
+    extern double fme_frame_seconds;
+    int fme_control_pressed(int ctl);
+    // JohnnyGuitar dispatches while the HUD processes a non-null reference.
+    if (!menu && (atomic_load(&listeners) & (1u << CROSSHAIR))) {
+        uint32_t im = rds32(0x11d8a80), ref = im ? rds32(im + 0xfc) : 0;
+        if (ref)
+            vqueue(CROSSHAIR, 0, ref, (int)id_of(rds32(ref + 0x20)), 1, vform(ref), vnum(0), vnum(0));
+    }
+    if (ntimers) timer_tick(dt, fme_frame_seconds, menu);
+    if (atomic_load(&listeners) & ((1u << MOUSEOVER) | (1u << UI_DELTA) | (1u << SLEEP_WAIT)))
+        poll_menu_selection(menu);
+    if (!(atomic_load(&listeners) & ((1u << CONTROL_DOWN) | (1u << CONTROL_UP)))) return;
+    unsigned mask = 0;
+    pthread_mutex_lock(&vmu);
+    for (int k = CONTROL_DOWN; k <= CONTROL_UP; k++) for (int i = 0; i < nvhandlers[k]; i++) {
+        int n = vh[k][i].number;
+        if (n == -1) mask = 0xfffffff;
+        else if ((unsigned)n < 28) mask |= 1u << n;
+    }
+    pthread_mutex_unlock(&vmu);
+    unsigned now = 0;
+    for (unsigned i = 0; i < 28; i++) if ((mask & (1u << i)) && fme_control_pressed(i)) {
+        now |= 1u << i;
+        if (!(controls_down & (1u << i))) vqueue(CONTROL_DOWN, 0, 0, i, 1, vnum(i), vnum(0), vnum(0));
+    }
+    for (unsigned i = 0; i < 28; i++) if ((controls_down & ~now) & (1u << i))
+        vqueue(CONTROL_UP, 0, 0, i, 1, vnum(i), vnum(0), vnum(0));
+    controls_down = now;
+}
+
+static void nif_update(uint32_t block) {
+    uint32_t data = gcalloc(1, 12);
+    if (!data) return;
+    fx->call_this(rds32(rds32(block) + 0xa4), block, 2, (uint32_t[]){data, 0});
+    gfree(data);
+}
+static int c_set_nif_trans(const FMECall *c, double *r) {
+    ARGS(6);
+    uint32_t b = nif_find_block(vnv_root(c->this_obj, a[4].u), a[0].s, 0);
+    if (!b) return 1;
+    for (unsigned i = 0; i < 3; i++) {
+        float v = a[i + 1].f;
+        if (a[5].u > 1) {
+            v = 0;
+            for (unsigned j = 0; j < 3; j++) v += rdsf(b + 0x68 + 4 * (3 * j + i)) * a[j + 1].f;
+        }
+        uint32_t t = b + 0x58 + i * 4;
+        wrsf(t, a[5].u ? rdsf(t) + v : v);
+    }
+    nif_update(b);
+    return 1;
+}
+// NetImmerse stores the three basis vectors consecutively. Script angles
+// are pitch, roll and yaw in degrees, with Y as the lean axis.
+static void nif_angles(uint32_t m, int inverse, double angles[3]) {
+    double y = -rdsf(m + (inverse ? 24 : 8));
+    angles[0] = atan2(rdsf(m + (inverse ? 28 : 20)), rdsf(m + 32)) * 180 / M_PI;
+    angles[1] = asin(fmin(1., fmax(-1., y))) * 180 / M_PI;
+    angles[2] = atan2(rdsf(m + (inverse ? 12 : 4)), rdsf(m)) * 180 / M_PI;
+}
+static void nif_rotate(uint32_t m, double x, double y, double z, int mode) {
+    double cx = cos(x), sx = sin(x), cy = cos(y), sy = sin(y), cz = cos(z), sz = sin(z);
+    double rot[] = {cy*cz, cy*sz, -sy,
+                    sx*sy*cz-cx*sz, sx*sy*sz+cx*cz, sx*cy,
+                    cx*sy*cz+sx*sz, cx*sy*sz-sx*cz, cx*cy};
+    double result[9];
+    for (unsigned i = 0; i < 9; i++) {
+        unsigned col = i / 3, row = i % 3;
+        if (mode == 1) {
+            result[i] = 0;
+            for (unsigned j = 0; j < 3; j++) result[i] += rdsf(m + 4 * (3*j + row)) * rot[3*col + j];
+        } else result[i] = mode ? rot[3*row + col] : rot[i];
+    }
+    for (unsigned i = 0; i < 9; i++) wrsf(m + 4 * i, result[i]);
+}
+static int c_set_nif_rot(const FMECall *c, double *r) {
+    ARGS(6);
+    uint32_t b = nif_find_block(vnv_root(c->this_obj, a[5].u), a[0].s, 0);
+    if (!b || a[4].u > 3) return 1;
+    const double rad = M_PI / 180;
+    nif_rotate(b + 0x34, a[1].f * rad, a[2].f * rad, a[3].f * rad, a[4].u);
+    nif_update(b);
+    return 1;
+}
+static int c_get_nif_rot(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t b = nif_find_block(vnv_root(c->this_obj, a[2].u), a[0].s, 0);
+    if (!b) return 1;
+    double angles[3];
+    nif_angles(b + (a[1].u & 1 ? 0x68 : 0x34), a[1].u & 2, angles);
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    for (int i = 0; i < 3; i++) {
+        Val v = vnum(angles[i]);
+        fme_arr_push(id, &v);
+    }
+    *r = id;
+    return 1;
+}
+typedef struct {
+    uint32_t id, applied, first_person;
+    char target[128], name[128];
+} NodeRequest;
+static NodeRequest nodes[128];
+static unsigned nnodes;
+static void vnv_nodes_reset(void) {
+    for (unsigned i = 0; i < nnodes; i++) nodes[i].applied = 0;
+}
+static uint32_t model_tree(uint32_t f) {
+    if (!ptr_ok(f)) return 0;
+    if (FORM_TYPE(f) >= 58 && FORM_TYPE(f) <= 64) return nif_root(f);
+    uint32_t m = fme_component(f, "TESModel"), loader = rds32(0x11c3b3c);
+    uint32_t path = m ? rds32(m + 4) : 0;
+    if (!path || !loader) return 0;
+    return fx->call_this(0x447080, loader, 6, (uint32_t[]){path, 0, 1, 0, 0, 1});
+}
+static int insert_node(NodeRequest *req, uint32_t root) {
+    if (!ptr_ok(root)) return 0;
+    int above = req->name[0] == '^';
+    const char *name = req->name + above;
+    if (!*name || nif_find_block(root, name, 0)) return 0;
+    uint32_t target = *req->target ? nif_find_block(root, req->target, 0) : root;
+    if (!target || (above && target == root)) return 0;
+    uint32_t parent = above ? rds32(target + 0x18) : target, index = 0;
+    if (!ptr_ok(parent)) return 0;
+    uint32_t vt = rds32(parent);
+    if (!ptr_ok(vt) || !fx->call_this(rds32(vt + 12), parent, 0, NULL)) return 0;
+    if (above) {
+        uint32_t count, data = ni_children_data(parent, &count);
+        while (index < count && rds32(data + 4 * index) != target) index++;
+        if (index == count) return 0;
+    }
+    uint32_t str = gstrdup(name), handle = fx->call(0xa5b690, 1, &str);
+    gfree(str);
+    if (!handle) return 0;
+    uint32_t node = fx->call(0xa5f030, 0, NULL);
+    if (!node) return 0;
+    wrs32(node + 8, handle);
+    if (above) {
+        fx->call_this(rds32(vt + 0xe0), parent, 2, (uint32_t[]){index, node});
+        fx->call_this(rds32(rds32(node) + 0xdc), node, 2, (uint32_t[]){target, 1});
+    } else fx->call_this(rds32(vt + 0xdc), parent, 2, (uint32_t[]){node, 1});
+    nif_update(node);
+    return 1;
+}
+// The player has two independent skeletons. ISControl's Bip01 Translate
+// lives only on the first-person skeleton, which can load after the third.
+static void refresh_player_node(NodeRequest *q, uint32_t third, uint32_t first) {
+    if (q->applied != third) {
+        q->applied = third;
+        insert_node(q, third);
+    }
+    if (q->first_person != first) {
+        q->first_person = first;
+        if (first != third) insert_node(q, first);
+    }
+}
+static void vnv_refresh_nodes(void) {
+    if (!nnodes) return;
+    uint32_t p = player();
+    if (!p) return;
+    uint32_t third = nif_root(p), first = vnv_root(p, 2);
+    for (unsigned i = 0; i < nnodes; i++)
+        if (nodes[i].id == id_of(p)) refresh_player_node(&nodes[i], third, first);
+}
+static int c_insert_node(const FMECall *c, double *r) {
+    ARGS(22);
+    if (!a[0].u || !(a[1].u & 1) || nnodes >= 128) return 1;
+    char spec[256];
+    fme_format(spec, sizeof spec, a[2].s, a + 3, given_args(a, 22) - 3);
+    char *sep = strchr(spec, '|');
+    if (sep) *sep++ = 0;
+    NodeRequest q = {.id = id_of(a[0].u)};
+    snprintf(q.target, sizeof q.target, "%s", sep ? spec : "");
+    snprintf(q.name, sizeof q.name, "%s", sep ? sep : spec);
+    if (!q.id || !*q.name) return 1;
+    for (unsigned i = 0; i < nnodes; i++)
+        if (q.id == nodes[i].id && !strcasecmp(q.name, nodes[i].name)) return 1;
+    if (a[1].u & 2) {
+        if (a[0].u == player()) refresh_player_node(&q, nif_root(a[0].u), vnv_root(a[0].u, 2));
+        else {
+            q.applied = model_tree(a[0].u);
+            insert_node(&q, q.applied);
+        }
+    }
+    nodes[nnodes++] = q;
+    *r = 1;
+    return 1;
+}
+static int c_model_block(const FMECall *c, double *r) {
+    ARGS(22);
+    char name[256];
+    fme_format(name, sizeof name, a[1].s, a + 2, given_args(a, 22) - 2);
+    for (unsigned i = 0; i < nnodes; i++) {
+        NodeRequest *q = &nodes[i];
+        if (q->id == id_of(a[0].u) && !strcasecmp(q->name + (q->name[0] == '^'), name)) {
+            *r = 1;
+            return 1;
+        }
+    }
+    *r = nif_find_block(model_tree(a[0].u), name, 0) != 0 ||
+         (a[0].u == player() && nif_find_block(vnv_root(a[0].u, 2), name, 0));
+    return 1;
+}
+
+
+static int c_read_threshold(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = a[0].u;
+    if (form_kind(f, 0x5a) || (ptr_ok(f) && FORM_TYPE(f) >= 0x76 && FORM_TYPE(f) <= 0x78))
+        *r = (int32_t)rds32(f + 0x18);
+    return 1;
+}
+static int c_aux_from_array(const FMECall *c, double *r) {
+    ARGS(3);
+    Arr *arr = fme_arr(a[1].u);
+    if (!arr || !*a[0].s) return 1;
+    Aux *v = aux_find(c, a[0].s, aux_owner(c, &a[2]), 1);
+    AuxVal *items = calloc(arr->n, sizeof *items);
+    if (arr->n && !items) return 1;
+    for (int i = 0; i < arr->n; ++i) {
+        Val x = arr->el[i].v;
+        if (x.type == V_FORM) items[i] = (AuxVal){AUX_REF, x.form};
+        if (x.type == V_NUM) items[i] = (AuxVal){AUX_FLOAT, x.n};
+        if (x.type == V_STR) items[i] = (AuxVal){AUX_STR, 0, strdup(x.s ? x.s : "")};
+    }
+    for (int i = 0; i < v->n; ++i) free(v->v[i].s);
+    free(v->v);
+    v->v = items;
+    *r = v->n = arr->n;
+    return 1;
+}
+static int c_nif_scale(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t b = nif_find_block(vnv_root(c->this_obj, a[1].u), a[0].s, 0);
+    if (b) *r = rdsf(b + 0x64);
+    return 1;
+}
+static int c_set_nif_scale(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t b = nif_find_block(vnv_root(c->this_obj, a[2].u), a[0].s, 0);
+    if (b && isfinite(a[1].f)) { wrsf(b + 0x64, a[1].f); nif_update(b); }
+    return 1;
+}
+static int c_nif_flag(const FMECall *c, double *r) {
+    ARGS(4);
+    uint32_t root = vnv_root(c->this_obj, a[3].u);
+    uint32_t b = !*a[0].s || !strcmp(a[0].s,"%e") ? root : nif_find_block(root, a[0].s, 0);
+    if (b && a[1].u < 32) {
+        uint32_t flags = rds32(b + 0x30), bit = 1u << a[1].u;
+        wrs32(b + 0x30, a[2].u ? flags | bit : flags & ~bit);
+    }
+    return 1;
+}
+static int c_nif_trans_out(const FMECall *c, double *r) {
+    ARGS(6);
+    uint32_t b = nif_find_block(vnv_root(c->this_obj, a[5].u), a[0].s, 0);
+    if (!b) return 1;
+    for (unsigned i = 0; i < 3; ++i)
+        if (ptr_ok(a[i+1].u)) wrsd(a[i+1].u + 8, rdsf(b + (a[4].u ? 0x8c : 0x58) + 4*i));
+    *r = 1;
+    return 1;
+}
+static int c_camera_movement(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t input = rds32(0x11f35cc);
+    if (!input) return 1;
+    float sensitivity = rdsf(0x11e0a70);
+    for (int i = 0; i < 2; ++i) {
+        double motion = (int32_t)rds32(input + 0x1b24 + i*4) * sensitivity;
+        if (i && rds8(0x11e0a60)) motion = -motion;
+        if (motion) *r = 1;
+        if (ptr_ok(a[i].u)) wrsd(a[i].u + 8, motion);
+    }
+    return 1;
+}
+static int c_reload_models(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t actor = c->this_obj;
+    int slot = HAS(0) ? (int)a[0].u : -1;
+    if (!form_kind(actor, 0x3b) || slot > 19 || slot == 6) return 1;
+    uint32_t process = rds32(actor + 0x68);
+    if (!process || rds32(process + 0x28)) return 1;
+    for (int view = 0; view <= (actor == player()); view++) {
+        uint32_t biped = rds32(actor + (view ? 0x68c : 0x1b4));
+        uint32_t root = vnv_root(actor, view + 1);
+        if (!root || !biped || rds32(biped + 0x2b0) != actor) continue;
+        for (int k = 0; k < 20; ++k) {
+            if (k == 6 || (slot >= 0 && k != slot)) continue;
+            uint32_t addr = biped + 0x34 + 16*k, node = rds32(addr);
+            if (!node) continue;
+            uint32_t parent = rds32(node + 0x18);
+            wrs32(addr, 0);
+            if (parent) fx->call_this(rds32(rds32(parent) + 0xe8), parent, 1, &node);
+        }
+        fx->call_this(0x606540, rds32(actor + 0x20), 3, (uint32_t[]){actor,biped,0});
+        fx->call_this(0x4ac1e0, biped, 1, (uint32_t[]){0});
+        nif_update(root);
+    }
+    return 1;
+}
+static uint32_t selected_tile(void) {
+    uint32_t im = rds32(0x11d8a80);
+    if (!im) return 0;
+    uint32_t tile = rds32(im + 0xcc);
+    return tile ? tile : rds32(im + 0xbc);
+}
+static int c_selected_id(const FMECall *c, double *r) {
+    uint32_t tile = selected_tile(), trait = 0xfaa;
+    uint32_t v = tile ? fx->call_this(FNV_TILE_GETVAL, tile, 1, &trait) : 0;
+    *r = v ? rdsf(v + 8) : -1;
+    return 1;
+}
+static int tile_label(const FMECall *c, double *r, int full) {
+    char result[1024] = "";
+    uint32_t t = selected_tile();
+    for (int i = 0; t && i < 48; i++) {
+        uint32_t p = rds32(t + 0x20);
+        if (!p) break;
+        char prev[1024];
+        strcpy(prev, result);
+        snprintf(result, sizeof result, "%s%s%s", (char *)gp(p), i ? "\\" : "", prev);
+        if (!full) break;
+        t = rds32(t + 0x28);
+    }
+    *r = fme_str_new(result, mod2(c));
+    return 1;
+}
+static int c_tile_name(const FMECall *c, double *r) { return tile_label(c,r,0); }
+static int c_tile_path(const FMECall *c, double *r) { return tile_label(c,r,1); }
+static void poll_menu_selection(int menu) {
+    static uint32_t prev, previous_menu;
+    double id = 0;
+    if (menu) c_active_menu(NULL, &id);
+    uint32_t tile = menu ? selected_tile() : 0;
+    if (id == 1012 && previous_menu != 1012) vqueue(SLEEP_WAIT,0,0,0,1,vnum(0),vnum(0),vnum(0));
+    if (id && tile && (tile != prev || previous_menu != id)) {
+        double index = -1;
+        c_selected_id(NULL, &index);
+        enum VEvent event = rds32(rds32(0x11d8a80)+0xcc) ? MOUSEOVER : UI_DELTA;
+        vqueue(event,0,0,(int)id,2,vnum(id),vnum(index),vnum(0));
+    }
+    prev = tile;
+    previous_menu = (uint32_t)id;
+}
+
+
+static int improved_recipes;
+static int c_improved_recipes(const FMECall *c, double *r) {
+    improved_recipes = 1;
+    return 1;
+}
+void fme_recipe_quantity(void) {
+    // The game's ingredient checks reduce this initial cap to the actual limit.
+    if (improved_recipes) wrs32(0x11d8ea8, INT32_MAX);
+}
+static int c_edid(const FMECall *c, double *r) {
+    const char *fme_edid_of(uint32_t);
+    ARGS(1);
+    uint32_t f = a[0].u ? a[0].u : c->this_obj;
+    *r = fme_str_new(f ? fme_edid_of(id_of(f)) : "", mod2(c));
+    return 1;
+}
+static int c_overweight(const FMECall *c, double *r) {
+    uint32_t p = player();
+    if (p) *r = !!(fx->call_this(0x954cc0, p, 0, NULL) & 255);
+    return 1;
+}
+static int c_remap(const FMECall *c, double *r) {
+    ARGS(5);
+    double width = a[2].f - a[1].f;
+    *r = a[3].f + (width ? (a[0].f - a[1].f) / width * (a[4].f - a[3].f) : 0);
+    return 1;
+}
+static int c_perk_browser(const FMECall *c, double *r) {
+    ARGS(2);
+    if (rds32(0x11d9fdc)) return 1;
+    fx->call(0x706270, 0, NULL);
+    uint32_t menu = rds32(0x11d9fdc);
+    if (!menu) return 1;
+    if (HAS(0) && (int)a[0].u >= 0) wrs32(menu + 0x60, a[0].u);
+    wrs32(menu + 0x5c, 0);
+    fx->call_this(0x785830, menu, 1, (uint32_t[]){1});
+    uint32_t back = rds32(menu + 0x4c), title = rds32(menu + 0x2c);
+    if (back) ui_setf(fx->call_this(FNV_TILE_GETVAL, back, 1, (uint32_t[]){0xfa3}), 0);
+    if (title && a[1].s[0]) {
+        uint32_t v = fx->call_this(FNV_TILE_GETVAL, title, 1, (uint32_t[]){0xfc4});
+        uint32_t g = gstrdup(a[1].s);
+        if (v) fx->call_this(0xa0a300, v, 2, (uint32_t[]){g,1});
+        gfree(g);
+    }
+    *r = 1;
+    return 1;
+}
+// The stock manager owns eight fonts and a flag at 0x20. Its allocation
+// is extended at creation. Only use extra slots on a hooked manager.
+static uint32_t extended_fonts;
+void fme_extend_fonts(uint32_t manager) {
+    extended_fonts = manager;
+    if (manager) memset(gp(manager + 0x24), 0, 80 * sizeof(uint32_t));
+}
+static int c_font_file(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t manager = rds32(0x11f33f8), id = a[0].u;
+    if (!manager || !id || id == 9 || id > 89 || !a[1].s[0] || strstr(a[1].s, "..")) return 1;
+    uint32_t slot = manager + (id - 1)*4;
+    if (id > 8 && extended_fonts != manager) return 1;
+    uint32_t old = rds32(slot);
+    if (old && rds32(old+4) && !strcasecmp(gp(rds32(old+4)), a[1].s)) { *r = 1; return 1; }
+    uint32_t info = gcalloc(1,0x54), path = gstrdup(a[1].s);
+    fx->call_this(0xa12020,info,3,(uint32_t[]){id,path,1});
+    if (rds32(info+0x38)) { wrs32(slot,info); *r = 1; }
+    return 1;
+}
+uint8_t fme_weapon_mod_flags(uint32_t actor);
+static unsigned mod_slot(uint32_t weapon, unsigned type, unsigned mask) {
+    if (form_kind(weapon, 40))
+        for (unsigned i = 0; i < 3; i++)
+            if ((mask & (1u << i)) && rds32(weapon+0x350+4*i) && rds32(weapon+0x180+4*i) == type) return i+1;
+    return 0;
+}
+static int c_mod_type(const FMECall *c,double *r) {
+    ARGS(2);
+    *r = mod_slot(optional_base(c,a[0].u),a[1].u,7);
+    return 1;
+}
+static int c_equipped_mod(const FMECall *c,double *r) {
+    ARGS(1);
+    uint32_t p = c->this_obj;
+    if (is_actor(p)) *r = !!mod_slot(fme_equipped_object(p,5),a[0].u,fme_weapon_mod_flags(p));
+    return 1;
+}
+static int c_has_scope(const FMECall *c,double *r) {
+    uint32_t p = c->this_obj, w = is_actor(p) ? fme_equipped_object(p,5) : 0;
+    if (w && (rds8(w + 0x100) & 4))
+        *r = !(rds32(w+0x12c) & 0x2000) ? 1 : mod_slot(w,14,fme_weapon_mod_flags(p)) ? 2 : 0;
+    return 1;
+}
+static int c_shots_sec(const FMECall *c,double *r) {
+    ARGS(1);
+    uint32_t w = optional_base(c,a[0].u);
+    if (form_kind(w,40)) *r = rdsf(w+0x134)*rdsf(w+0x130);
+    return 1;
+}
+static int c_weapon_bit(const FMECall *c,double *r) {
+    ARGS(3);
+    uint32_t w = optional_base(c,a[2].u), i = a[0].u;
+    if (!form_kind(w,40) || i >= 40) return 1;
+    uint32_t addr = i < 8 ? w+0x100 : w+0x12c+(i-8)/8, bit = 1u << (i%8);
+    wrs8(addr,a[1].u ? rds8(addr)|bit : rds8(addr)&~bit);
+    *r = 1;
+    return 1;
+}
+static int c_angles_out(const FMECall *c,double *r) {
+    ARGS(4);
+    if (refr_ok(c->this_obj)) for (unsigned i=0;i<3;i++)
+        if (ptr_ok(a[i].u)) wrsd(a[i].u+8,rdsf(c->this_obj+0x24+4*i)*180/M_PI);
+    return 1;
+}
+static int c_angles_in(const FMECall *c,double *r) {
+    ARGS(4);
+    if (refr_ok(c->this_obj)) for (unsigned i=0;i<3;i++) {
+        uint32_t addr = c->this_obj+0x24+4*i;
+        if (isfinite(a[i].f)) wrsf(addr,a[i].f*M_PI/180 + (a[3].u == 2 ? rdsf(addr):0));
+    }
+    return 1;
+}
+
+
+int fme_remove_scope_path(const FMECall *, double *);
+static int c_has_setting(const FMECall *c, double *r) {
+    ARGS(2);
+    *r = cached_setting(c,a[0].s,a[1].s) != NULL;
+    return 1;
+}
+static int c_weapon_mod_value(const FMECall *c, double *r) {
+    ARGS(3);
+    if (form_kind(a[0].u,40) && a[1].u >= 1 && a[1].u <= 3)
+        wrsf(a[0].u + 0x18c + 4*(a[1].u-1),a[2].f);
+    return 1;
+}
+static int c_refresh_anims(const FMECall *c, double *r) {
+    if (!is_actor(c->this_obj)) return 1;
+    uint32_t process = rds32(c->this_obj+0x68);
+    if (process && !rds32(process+0x28)) {
+        uint32_t anim = rds32(process+0x1c0);
+        if (anim) fx->call_this(0x499240,anim,1,(uint32_t[]){0});
+    }
+    return 1;
+}
+static int c_rename_block(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t b = nif_find_block(vnv_root(c->this_obj, a[2].u),a[0].s,0);
+    if (b && *a[1].s) {
+        uint32_t s = gstrdup(a[1].s), name = fx->call(0xa5b690,1,&s);
+        gfree(s);
+        if (name) { wrs32(b+8,name); *r = 1; }
+    }
+    return 1;
+}
+static int c_attach_model(const FMECall *c, double *r) {
+    ARGS(22);
+    uint32_t root = a[0].u == player() ? vnv_root(a[0].u,2) : model_tree(a[0].u);
+    uint32_t loader = rds32(0x11c3b3c);
+    if (!root || !loader) return 1;
+    char spec[512];
+    fme_format(spec,sizeof spec,a[2].s,a+3,given_args(a,22)-3);
+    char *path = strchr(spec,'|');
+    if (path) { *path++ = 0; root = nif_find_block(root,spec,0); }
+    else path = spec;
+    if (!root || !*path || strstr(path,"..") || !fx->call_this(rds32(rds32(root)+12),root,0,NULL)) return 1;
+    uint32_t g = gstrdup(path);
+    uint32_t model = fx->call_this(0x447080,loader,6,(uint32_t[]){g,0,1,0,0,1});
+    gfree(g);
+    if (!model || model == root) return 1;
+    uint32_t parent = rds32(model+0x18);
+    if (a[1].u & 1) {
+        if (parent) return 1;
+        for (uint32_t t=root; t; t=rds32(t+0x18)) if (t == model) return 1;
+        fx->call_this(rds32(rds32(root)+0xdc),root,2,(uint32_t[]){model,1});
+    } else if (parent == root) fx->call_this(rds32(rds32(root)+0xe8),root,1,&model);
+    else return 1;
+    nif_update(root);
+    *r = 1;
+    return 1;
+}
+static uint32_t optics_shape(const FMECall *c,const char *name) {
+    uint32_t shape = nif_find_block(vnv_root(c->this_obj,2),name,0);
+    if (!shape) shape = nif_find_block(vnv_root(c->this_obj,1),name,0);
+    return shape && (rds32(shape)==0x109cd44 || rds32(shape)==0x109d454) ? shape : 0;
+}
+static int c_material_value(const FMECall *c, double *r) {
+    ARGS(3);
+    uint32_t shape = optics_shape(c,a[0].s), mat = shape ? rds32(shape+0xa4) : 0;
+    static const unsigned offsets[] = {0x1c,0x20,0x24,0x28,0x2c,0x30,0x38,0x3c,0x40};
+    if (mat && rds32(mat)==0x109d6c4 && a[1].u<9 && a[2].f>=0) {
+        wrsf(mat+offsets[a[1].u],a[2].f);
+        wrs32(mat+0x44,rds32(mat+0x44)+1);
+    }
+    return 1;
+}
+static int c_texture_key(const FMECall *c, double *r) {
+    ARGS(4);
+    uint32_t shape = optics_shape(c,a[0].s), tex = shape ? rds32(shape+0xb0) : 0;
+    if (!tex || rds32(tex)!=0x109c514 || a[1].u>=256) return 1;
+    uint32_t ctrl = rds32(tex+12);
+    for (unsigned i=0;ctrl && i<a[1].u;i++) ctrl=rds32(ctrl+0x30);
+    if (!ctrl || rds32(ctrl)!=0x1098184) return 1;
+    uint32_t interp = rds32(ctrl+0x34);
+    if (!interp || rds32(interp)!=0x1096f34) return 1;
+    uint32_t data = rds32(interp+0x10);
+    if (!data || rds32(data)!=0x102dabc || a[2].u>=rds32(data+8)) return 1;
+    uint32_t keys = rds32(data+12), stride = rds8(data+0x14);
+    if (keys && stride>=8) wrsf(keys+stride*a[2].u+4,a[3].f);
+    return 1;
+}
+static float near_distance;
+static int c_clip_distance(const FMECall *c, double *r) {
+    ARGS(1);
+    if (isfinite(a[0].f)) { near_distance = fmaxf(0,a[0].f); *r = 1; }
+    return 1;
+}
+// Only the SetViewFrustum call should see the adjusted projection.
+static _Thread_local struct { uint32_t camera, frustum, ratio, plane; } saved_view;
+void fme_restore_frustum(void) {
+    if (!saved_view.camera) return;
+    wrs32(saved_view.camera + 0xfc, saved_view.ratio);
+    wrs32(saved_view.frustum + 16, saved_view.plane);
+    saved_view.camera = 0;
+}
+void fme_viewmodel_frustum(uint32_t camera,uint32_t frustum) {
+    if (!camera || !frustum || near_distance<=0) return;
+    saved_view.camera = camera;
+    saved_view.frustum = frustum;
+    saved_view.ratio = rds32(camera + 0xfc);
+    saved_view.plane = rds32(frustum + 16);
+    float distance = fmaxf(0.001f,near_distance);
+    wrsf(frustum+16,distance);
+    wrsf(camera+0xfc,rdsf(frustum+20)/distance);
+}
+
+
+static int c_read_weapon_bit(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t w = optional_base(c, a[1].u), i = a[0].u;
+    if (!form_kind(w, 40) || i >= 40) return 1;
+    *r = (rds8(i < 8 ? w + 0x100 : w + 0x12c + (i-8)/8) >> (i%8)) & 1;
+    return 1;
+}
+static int c_sound_path(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t path = a[0].u ? rds32(a[0].u + 0x34) : 0;
+    *r = fme_str_new(path ? (const char *)gp(path) : "", mod2(c));
+    return 1;
+}
+
+// JohnnyGuitar's GetAvailablePerks uses DataHandler order and the game's
+// two condition checks. The actor level belongs to the ActorValueOwner.
+static int c_available_perks(const FMECall *c, double *r) {
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    *r = id;
+    uint32_t data = rds32(0x11c3f2c), actor = is_actor(c->this_obj) ? c->this_obj : player();
+    if (!data || !is_actor(actor)) return 1;
+    uint32_t owner = actor + 0xa4;
+    int level = fx->call_this(rds32(rds32(owner) + 0x28), owner, 0, NULL) & 0xffff;
+    for (uint32_t node = data + 0x178; node; node = rds32(node + 4)) {
+        uint32_t perk = rds32(node);
+        if (!form_kind(perk, 0x56)) continue;
+        int min_level = (int8_t)rds8(perk + 0x39);
+        if (min_level <= 0 || min_level > level || rds8(perk + 0x38) ||
+            eval_perk(actor, perk) >= rds8(perk + 0x3a)) continue;
+        if (!(fx->call_this(0x5eb5e0, perk, 0, NULL) & 255) ||
+            !(fx->call_this(0x5eba00, perk, 1, &actor) & 255) ||
+            !(fx->call_this(0x785150, perk, 1, &actor) & 255)) continue;
+        Val value = vform(perk);
+        fme_arr_push(id, &value);
+    }
+    return 1;
+}
+// ToANSIChar keyCode [bIgnoreKeyboardState=0] (ShowOff NVSE 1.82+): DirectInput scancode to printable ASCII char,
+// or "" for non-printable/control keys. Applies current Shift state unless bIgnoreKeyboardState is non-zero.
+static int c_toansichar(const FMECall *c, double *r) {
+    ARGS(2);
+    int dik = (int)a[0].u;
+    int ignore_state = HAS(1) && a[1].u != 0;
+    int shift = !ignore_state && (fme_key_down(42) || fme_key_down(54));
+    char ch = 0;
+    static const char unshifted[128] = {
+        [2] = '1', [3] = '2', [4] = '3', [5] = '4', [6] = '5', [7] = '6', [8] = '7', [9] = '8',
+        [10] = '9', [11] = '0', [12] = '-', [13] = '=',
+        [16] = 'q', [17] = 'w', [18] = 'e', [19] = 'r', [20] = 't', [21] = 'y', [22] = 'u', [23] = 'i',
+        [24] = 'o', [25] = 'p', [26] = '[', [27] = ']',
+        [30] = 'a', [31] = 's', [32] = 'd', [33] = 'f', [34] = 'g', [35] = 'h', [36] = 'j', [37] = 'k',
+        [38] = 'l', [39] = ';', [40] = '\'', [41] = '`', [43] = '\\',
+        [44] = 'z', [45] = 'x', [46] = 'c', [47] = 'v', [48] = 'b', [49] = 'n', [50] = 'm',
+        [51] = ',', [52] = '.', [53] = '/', [55] = '*', [57] = ' ',
+        [71] = '7', [72] = '8', [73] = '9', [74] = '-', [75] = '4', [76] = '5', [77] = '6', [78] = '+',
+        [79] = '1', [80] = '2', [81] = '3', [82] = '0', [83] = '.', [86] = '\\',
+    };
+    static const char shifted[128] = {
+        [2] = '!', [3] = '@', [4] = '#', [5] = '$', [6] = '%', [7] = '^', [8] = '&', [9] = '*',
+        [10] = '(', [11] = ')', [12] = '_', [13] = '+',
+        [16] = 'Q', [17] = 'W', [18] = 'E', [19] = 'R', [20] = 'T', [21] = 'Y', [22] = 'U', [23] = 'I',
+        [24] = 'O', [25] = 'P', [26] = '{', [27] = '}',
+        [30] = 'A', [31] = 'S', [32] = 'D', [33] = 'F', [34] = 'G', [35] = 'H', [36] = 'J', [37] = 'K',
+        [38] = 'L', [39] = ':', [40] = '"', [41] = '~', [43] = '|',
+        [44] = 'Z', [45] = 'X', [46] = 'C', [47] = 'V', [48] = 'B', [49] = 'N', [50] = 'M',
+        [51] = '<', [52] = '>', [53] = '?', [55] = '*', [57] = ' ',
+        [71] = '7', [72] = '8', [73] = '9', [74] = '-', [75] = '4', [76] = '5', [77] = '6', [78] = '+',
+        [79] = '1', [80] = '2', [81] = '3', [82] = '0', [83] = '.', [86] = '|',
+    };
+    if (dik >= 0 && dik < 128)
+        ch = shift ? shifted[dik] : unshifted[dik];
+    else if (dik == 141)
+        ch = '=';
+    else if (dik == 181)
+        ch = '/';
+    char out[2] = {ch, 0};
+    *r = fme_str_new(out, mod_of(c));
+    return 1;
+}
+// GetSpellUsageNumEx spellForm (ShowOff NVSE 1.82+): actor's spell/ingestible usage count (0 when untracked).
+static int c_getspellusagenumex(const FMECall *c, double *r) {
+    ARGS(1);
+    (void)a;
+    *r = 0;
+    return 1;
+}
+
+// VNV Extended Phase 2A: movement, sleep/wait, AuxStringMapArray and MCMExtender commands.
+static int c_release_button(const FMECall *c, double *r) {
+    ARGS(1);
+    fnv_input_control((int)a[0].u, 0, 0);
+    (void)r;
+    return 1;
+}
+static int c_is_hostiles_nearby(const FMECall *c, double *r) {
+    (void)c;
+    *r = 0;
+    uint32_t p = player();
+    if (p && rds8(p + 0xdf0) && !rds8(p + 0xdf1)) {
+        *r = 1;
+        return 1;
+    }
+    for (uint32_t n = p ? rds32(p + 0xd48) : 0; n; n = rds32(n + 4)) {
+        uint32_t target = rds32(n);
+        if (target && rds8(target + 4)) {
+            *r = 1;
+            break;
+        }
+    }
+    return 1;
+}
+static int c_is_aiming(const FMECall *c, double *r) {
+    uint32_t actor = is_actor(c->this_obj) ? c->this_obj : player();
+    *r = actor ? (fx->call_this(FNV_GET_IRONSIGHTS, actor, 0, NULL) & 0xff) != 0 : 0;
+    return 1;
+}
+static int c_is_blocking_or_aiming(const FMECall *c, double *r) {
+    uint32_t actor = is_actor(c->this_obj) ? c->this_obj : player();
+    uint32_t proc = high_proc(actor);
+    *r = (actor && (fx->call_this(FNV_GET_IRONSIGHTS, actor, 0, NULL) & 0xff)) ||
+         (proc && rds16(proc + 0x2ec) == 1);
+    return 1;
+}
+static int c_get_sleep_wait_menu_state(const FMECall *c, double *r) {
+    (void)c;
+    uint32_t m = rds32(0x011da920u);
+    *r = m ? (rds8(m + 0x45) ? 2 : 1) : 0;
+    return 1;
+}
+static int c_get_johnny_patch(const FMECall *c, double *r) {
+    ARGS(1);
+    *r = a[0].u == 1 || a[0].u == 8;
+    return 1;
+}
+
+typedef struct {
+    uint8_t mod;
+    uint32_t owner;
+    char name[48];
+    char *key;
+    AuxVal val;
+} AuxStrMap;
+static AuxStrMap *aux_smap;
+static int naux_smap, caux_smap;
+static int aux_smap_matches(const AuxStrMap *e, uint8_t mod, uint32_t owner, const char *name) {
+    return e->mod == mod && e->owner == owner && !strcasecmp(e->name, name);
+}
+static AuxStrMap *aux_smap_find(uint8_t mod, uint32_t owner, const char *name, const char *key) {
+    for (int i = 0; i < naux_smap; i++)
+        if (aux_smap_matches(&aux_smap[i], mod, owner, name) &&
+            !strcasecmp(aux_smap[i].key ? aux_smap[i].key : "", key ? key : ""))
+            return &aux_smap[i];
+    return NULL;
+}
+static AuxStrMap *aux_smap_slot(const FMECall *c, const char *name, const char *key, const FMEArg *form) {
+    uint8_t mod = aux_mod(c, name);
+    uint32_t owner = aux_owner(c, form);
+    AuxStrMap *e = aux_smap_find(mod, owner, name, key);
+    if (e) {
+        if (e->val.type == AUX_STR) free(e->val.s);
+        e->val = (AuxVal){0};
+        return e;
+    }
+    if (naux_smap == caux_smap) {
+        caux_smap = caux_smap ? caux_smap * 2 : 128;
+        aux_smap = realloc(aux_smap, (size_t)caux_smap * sizeof *aux_smap);
+    }
+    e = &aux_smap[naux_smap++];
+    memset(e, 0, sizeof *e);
+    e->mod = mod;
+    e->owner = owner;
+    snprintf(e->name, sizeof e->name, "%s", name);
+    e->key = strdup(key ? key : "");
+    return e;
+}
+static AuxStrMap *aux_smap_set(const FMECall *c, const char *name, const char *key, const FMEArg *form, int type,
+                               double n, const char *s) {
+    AuxStrMap *e = aux_smap_slot(c, name, key, form);
+    e->val.type = type;
+    e->val.n = n;
+    e->val.s = type == AUX_STR ? strdup(s ? s : "") : NULL;
+    return e;
+}
+static void aux_smap_remove_at(int i) {
+    if (aux_smap[i].val.type == AUX_STR) free(aux_smap[i].val.s);
+    free(aux_smap[i].key);
+    aux_smap[i] = aux_smap[--naux_smap];
+    if (!naux_smap) {
+        free(aux_smap);
+        aux_smap = NULL;
+        caux_smap = 0;
+    }
+}
+static int c_auxsmap_size(const FMECall *c, double *r) {
+    ARGS(2);
+    uint8_t mod = aux_mod(c, a[0].s);
+    uint32_t owner = aux_owner(c, &a[1]);
+    int count = 0;
+    for (int i = 0; i < naux_smap; i++)
+        if (aux_smap_matches(&aux_smap[i], mod, owner, a[0].s)) count++;
+    *r = count;
+    return 1;
+}
+static int c_auxsmap_type(const FMECall *c, double *r) {
+    ARGS(3);
+    AuxStrMap *e = aux_smap_find(aux_mod(c, a[0].s), aux_owner(c, &a[2]), a[0].s, a[1].s);
+    if (e) *r = e->val.type;
+    return 1;
+}
+static int c_auxsmap_getflt(const FMECall *c, double *r) {
+    ARGS(3);
+    AuxStrMap *e = aux_smap_find(aux_mod(c, a[0].s), aux_owner(c, &a[2]), a[0].s, a[1].s);
+    if (e && e->val.type == AUX_FLOAT) *r = e->val.n;
+    return 1;
+}
+static int c_auxsmap_getref(const FMECall *c, double *r) {
+    ARGS(3);
+    AuxStrMap *e = aux_smap_find(aux_mod(c, a[0].s), aux_owner(c, &a[2]), a[0].s, a[1].s);
+    uint64_t id = e && e->val.type == AUX_REF ? (uint32_t)e->val.n : 0;
+    memcpy(r, &id, 8);
+    return 1;
+}
+static int c_auxsmap_getstr(const FMECall *c, double *r) {
+    ARGS(3);
+    AuxStrMap *e = aux_smap_find(aux_mod(c, a[0].s), aux_owner(c, &a[2]), a[0].s, a[1].s);
+    *r = fme_str_new(e && e->val.type == AUX_STR && e->val.s ? e->val.s : "", mod_of(c));
+    return 1;
+}
+static int c_auxsmap_keys(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t id = fme_arr_new(ARR_ARRAY, mod2(c));
+    uint8_t mod = aux_mod(c, a[0].s);
+    uint32_t owner = aux_owner(c, &a[1]);
+    for (int i = 0; i < naux_smap; i++) {
+        AuxStrMap *e = &aux_smap[i];
+        if (!aux_smap_matches(e, mod, owner, a[0].s)) continue;
+        Val v = {.type = V_STR, .s = e->key ? e->key : ""};
+        fme_arr_push(id, &v);
+    }
+    *r = id;
+    return 1;
+}
+static int c_auxsmap_asarr(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t id = fme_arr_new(ARR_STRINGMAP, mod2(c));
+    uint8_t mod = aux_mod(c, a[0].s);
+    uint32_t owner = aux_owner(c, &a[1]);
+    for (int i = 0; i < naux_smap; i++) {
+        AuxStrMap *e = &aux_smap[i];
+        if (!aux_smap_matches(e, mod, owner, a[0].s)) continue;
+        Val k = {.type = V_STR, .s = e->key ? e->key : ""};
+        Val v = {0};
+        if (e->val.type == AUX_FLOAT)
+            v = (Val){.type = V_NUM, .n = e->val.n};
+        else if (e->val.type == AUX_REF)
+            v = (Val){.type = V_FORM, .form = (uint32_t)e->val.n};
+        else if (e->val.type == AUX_STR)
+            v = (Val){.type = V_STR, .s = e->val.s ? e->val.s : ""};
+        else
+            continue;
+        fme_arr_set(id, &k, &v);
+    }
+    *r = id;
+    return 1;
+}
+static int c_auxsmap_fromarr(const FMECall *c, double *r) {
+    ARGS(3);
+    Arr *src = fme_arr(a[1].u);
+    if (!src || !a[0].s[0]) return 1;
+    for (uint32_t i = 0; i < src->n; i++) {
+        const Val *k = &src->el[i].key, *v = &src->el[i].v;
+        if (k->type != V_STR || !k->s) continue;
+        if (v->type == V_NUM)
+            aux_smap_set(c, a[0].s, k->s, &a[2], AUX_FLOAT, v->n, NULL);
+        else if (v->type == V_FORM)
+            aux_smap_set(c, a[0].s, k->s, &a[2], AUX_REF, (double)v->form, NULL);
+        else if (v->type == V_STR)
+            aux_smap_set(c, a[0].s, k->s, &a[2], AUX_STR, 0, v->s ? v->s : "");
+    }
+    *r = 1;
+    return 1;
+}
+static int c_auxsmap_setflt(const FMECall *c, double *r) {
+    ARGS(4);
+    aux_smap_set(c, a[0].s, a[1].s, &a[3], AUX_FLOAT, a[2].f, NULL);
+    *r = 1;
+    return 1;
+}
+static int c_auxsmap_setref(const FMECall *c, double *r) {
+    ARGS(4);
+    aux_smap_set(c, a[0].s, a[1].s, &a[3], AUX_REF, (double)id_of(a[2].u), NULL);
+    *r = 1;
+    return 1;
+}
+static int c_auxsmap_setstr(const FMECall *c, double *r) {
+    ARGS(4);
+    aux_smap_set(c, a[0].s, a[1].s, &a[3], AUX_STR, 0, a[2].s);
+    *r = 1;
+    return 1;
+}
+static int c_auxsmap_erase(const FMECall *c, double *r) {
+    ARGS(3);
+    uint8_t mod = aux_mod(c, a[0].s);
+    uint32_t owner = aux_owner(c, &a[2]);
+    for (int i = 0; i < naux_smap; i++) {
+        AuxStrMap *e = &aux_smap[i];
+        if (aux_smap_matches(e, mod, owner, a[0].s) &&
+            !strcasecmp(e->key ? e->key : "", a[1].s ? a[1].s : "")) {
+            aux_smap_remove_at(i);
+            *r = 1;
+            return 1;
+        }
+    }
+    return 1;
+}
+static int c_auxsmap_destroy(const FMECall *c, double *r) {
+    ARGS(2);
+    uint8_t mod = aux_mod(c, a[0].s);
+    uint32_t owner = aux_owner(c, &a[1]);
+    int removed = 0;
+    for (int i = 0; i < naux_smap;) {
+        if (aux_smap_matches(&aux_smap[i], mod, owner, a[0].s)) {
+            aux_smap_remove_at(i);
+            removed++;
+        } else
+            i++;
+    }
+    *r = removed;
+    return 1;
+}
+static int c_get_string_setting(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t s = fme_find_setting(a[0].s, strchr(a[0].s, ':') != NULL);
+    if (s) {
+        uint32_t nm = rds32(s + 8);
+        if (nm && (char)(rds8(nm) | 0x20) == 's') {
+            uint32_t vp = rds32(s + 4);
+            *r = fme_str_new(vp ? (const char *)gp(vp) : "", mod_of(c));
+            return 1;
+        }
+    }
+    *r = fme_str_new("", mod_of(c));
+    return 1;
+}
+static int c_is_base_form(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t f = HAS(0) ? a[0].u : c->this_obj;
+    if (!f) {
+        *r = 0;
+        return 1;
+    }
+    uint8_t t = FORM_TYPE(f);
+    *r = t != 58 && t != 59 && t != 60;
+    return 1;
+}
+static int c_set_global_variable(const FMECall *c, double *r) {
+    ARGS(2);
+    if (form_kind(a[0].u, 6)) wrsf(a[0].u + 0x24, a[1].f);
+    (void)r;
+    return 1;
+}
+static int c_set_value_alt(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t v = a[0].u ? fme_component(a[0].u, "TESValueForm") : 0;
+    if (v) wrs32(v + 4, a[1].u);
+    (void)r;
+    return 1;
+}
+static int c_set_script_disabled(const FMECall *c, double *r) {
+    ARGS(2);
+    (void)r;
+    return 1;
+}
+static int c_get_string_ui_dimensions(const FMECall *c, double *r) {
+    ARGS(6);
+    size_t len = strlen(a[0].s);
+    double scale = a[2].f > 0 ? a[2].f / 100.0 : 1.0;
+    double h = 20.0 * scale, w = (double)len * 10.0 * scale;
+    double out[3] = {w, h, (double)len};
+    for (int i = 0; i < 3; i++)
+        if (ptr_ok(a[i + 3].u)) wrsd(a[i + 3].u + 8, out[i]);
+    *r = 1;
+    return 1;
+}
+static int c_run_script_snippet(const FMECall *c, double *r) {
+    ARGS(22);
+    char body[2048], src[2200];
+    fme_format(body, sizeof body, a[1].s, a + 2, given_args(a, 22) - 2);
+    if (!body[0]) return 1;
+    snprintf(src, sizeof src, "scn fmeSnippet\nbegin Function {}\n%s\nend\n", body);
+    uint32_t fme_script_from_source(const char *);
+    uint32_t sc = fme_script_from_source(src);
+    if (sc) {
+        fme_call_script(FORM_ID(sc), NULL, 0, c->this_obj);
+        *r = 1;
+    }
+    return 1;
+}
+// VNV Extended Phase 2B: PipBoyUITweaks and UII commands.
+static int c_get_base_actor_value_alt(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t f = HAS(1) ? a[1].u : c->this_obj;
+    if (!f) return 1;
+    uint32_t owner;
+    if (FORM_TYPE(f) == 59 || FORM_TYPE(f) == 60)
+        owner = f + 0xa4u;
+    else
+        owner = fme_component(f, "ActorValueOwner");
+    uint32_t vt = owner ? rds32(owner) : 0;
+    if (vt) {
+        uint32_t av = a[0].u;
+        fx->call_this(rds32(vt + 0x0c), owner, 1, &av);
+        *r = fpop(c);
+    }
+    return 1;
+}
+static int c_get_level_up_menu_points(const FMECall *c, double *r) {
+    ARGS(1);
+    (void)c;
+    uint32_t m = rds32(0x011d9fdcu);
+    if (!m) return 1;
+    if (a[0].u == 0) {
+        uint32_t total = rds32(m + 0x54), spent = rds32(m + 0x5c);
+        *r = total > spent ? (double)(total - spent) : 0;
+    } else if (a[0].u == 1) {
+        *r = (double)rds32(m + 0x58);
+    }
+    return 1;
+}
+static int c_get_equipped_item_refs(const FMECall *c, double *r) {
+    ARGS(1);
+    uint32_t actor = is_actor(c->this_obj) ? c->this_obj : player();
+    uint32_t mask = HAS(0) ? a[0].u : 0xffffffffu;
+    uint32_t arr = fme_arr_new(ARR_ARRAY, mod2(c));
+    uint32_t seen[20];
+    int nseen = 0;
+    for (int slot = 0; slot < 20; slot++) {
+        if (!(mask & (1u << slot))) continue;
+        uint32_t id = actor ? fme_equipped_item_ref(actor, slot) : 0;
+        if (!id) continue;
+        int found = 0;
+        for (int i = 0; i < nseen; i++)
+            if (seen[i] == id) {
+                found = 1;
+                break;
+            }
+        if (found) continue;
+        seen[nseen++] = id;
+        fme_arr_push(arr, &(Val){.type = V_FORM, .form = id});
+    }
+    *r = arr;
+    return 1;
+}
+static int c_get_equipped_weapon_ref(const FMECall *c, double *r) {
+    uint32_t actor = is_actor(c->this_obj) ? c->this_obj : player();
+    uint64_t id = actor ? fme_equipped_item_ref(actor, 5) : 0;
+    memcpy(r, &id, 8);
+    return 1;
+}
+static int c_get_calculated_equipped_weight(const FMECall *c, double *r) {
+    ARGS(2);
+    uint32_t actor = is_actor(c->this_obj) ? c->this_obj : player();
+    uint32_t mask = HAS(1) ? a[1].u : 0xffffffffu;
+    if (!actor) return 1;
+    uint32_t seen[20];
+    int nseen = 0;
+    double total = 0;
+    for (int slot = 0; slot < 20; slot++) {
+        if (!(mask & (1u << slot))) continue;
+        uint32_t base = fme_equipped_object(actor, slot);
+        if (!base) continue;
+        int found = 0;
+        for (int i = 0; i < nseen; i++)
+            if (seen[i] == base) {
+                found = 1;
+                break;
+            }
+        if (found) continue;
+        seen[nseen++] = base;
+        uint32_t wf = fme_component(base, "TESWeightForm");
+        if (wf) {
+            float w = rdsf(wf + 4);
+            if (isfinite(w) && w > 0) total += w;
+        }
+    }
+    *r = total;
+    return 1;
+}
+static double item_cond_ratio(uint32_t ref, uint32_t base) {
+    if (!ref || ref == base || FORM_TYPE(ref) != 58) return 1.0;
+    uint32_t x = extra_of(ref + 0x44, 0x25);
+    uint32_t hf = base ? fme_component(base, "TESHealthForm") : 0;
+    uint32_t max_hp = hf ? rds32(hf + 4) : 0;
+    if (!x || !max_hp) return 1.0;
+    double ratio = (double)rdsf(x + 12) / (double)max_hp;
+    if (ratio < 0.0) ratio = 0.0;
+    if (ratio > 1.0) ratio = 1.0;
+    return ratio;
+}
+static int c_get_calculated_item_value(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t f = c->this_obj;
+    if (!f) return 1;
+    uint8_t t = FORM_TYPE(f);
+    uint32_t base = (t == 58 || t == 59 || t == 60) ? rds32(f + 0x20) : f;
+    uint32_t vf = base ? fme_component(base, "TESValueForm") : 0;
+    if (!vf) return 1;
+    double val = (double)(int32_t)rds32(vf + 4);
+    double cond = item_cond_ratio(f, base);
+    *r = val > 0 ? val * pow(cond, 1.5) : 0;
+    return 1;
+}
+static int c_get_armor_effective_dt(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t f = c->this_obj;
+    uint32_t base = f && (FORM_TYPE(f) == 58 || FORM_TYPE(f) == 59 || FORM_TYPE(f) == 60) ? rds32(f + 0x20) : f;
+    if (!base || FORM_TYPE(base) != 24) return 1;
+    double cond = item_cond_ratio(f, base);
+    double mult = cond >= 0.5 ? 1.0 : 0.66 + 0.68 * cond;
+    *r = (double)rdsf(base + 0x17c) * mult;
+    return 1;
+}
+static int c_get_armor_effective_dr(const FMECall *c, double *r) {
+    *r = 0;
+    uint32_t f = c->this_obj;
+    uint32_t base = f && (FORM_TYPE(f) == 58 || FORM_TYPE(f) == 59 || FORM_TYPE(f) == 60) ? rds32(f + 0x20) : f;
+    if (!base || FORM_TYPE(base) != 24) return 1;
+    double cond = item_cond_ratio(f, base);
+    double mult = cond >= 0.5 ? 1.0 : 0.66 + 0.68 * cond;
+    *r = (double)rds16(base + 0x178) / 100.0 * mult;
+    return 1;
+}
+static int c_get_addiction_effect(const FMECall *c, double *r) {
+    ARGS(1);
+    (void)c;
+    uint32_t f = a[0].u;
+    ret_id(r, form_kind(f, 47) ? rds32(f + 0xc0) : 0);
+    return 1;
+}
+static int c_get_addiction_chance(const FMECall *c, double *r) {
+    ARGS(1);
+    (void)c;
+    uint32_t f = a[0].u;
+    if (form_kind(f, 47)) *r = rdsf(f + 0xc4);
+    return 1;
+}
+static int c_get_ingestible_flag(const FMECall *c, double *r) {
+    ARGS(2);
+    (void)c;
+    uint32_t f = a[0].u;
+    *r = form_kind(f, 47) && (rds32(f + 0xbc) & a[1].u) != 0;
+    return 1;
+}
+int fme_showoff_string(const FMECall *c, double *r);
 static const struct {
     const char *name;
     int ret;
     const char *params;
     FMEExecute fn;
 } impl[] = {
+    {"GetAvailablePerks", 3, "", c_available_perks},
+    {"SetJohnnyOnCrosshairEventHandler", 0, "013d81bd81", c_crosshair_event},
+    {"GetWeaponHasFlag", 0, "01bd", c_read_weapon_bit},
+    {"GetSoundSourceFile", 2, "0c", c_sound_path},
+    {"HasINISetting_Cached", 0, "0080", c_has_setting},
+    {"RefMapArrayErase", 0, "00bd", c_map_erase},
+    {"RemoveScopeModelPath", 0, "3d", fme_remove_scope_path},
+    {"SetWeaponItemModValue", 0, "3d0102", c_weapon_mod_value},
+    {"RefreshAnimData", 0, "", c_refresh_anims},
+    {"RenameNifBlock", 0, "000081", c_rename_block},
+    {"AttachModel", 0, "3d010082828282828282828282828282828282828282", c_attach_model},
+    {"SetMaterialPropertyValue", 0, "000102", c_material_value},
+    {"SetTextureTransformKey", 0, "00010102", c_texture_key},
+    {"SetViewmodelClipDistance", 0, "02", c_clip_distance},
+    {"EnableImprovedRecipeMenu", 0, "", c_improved_recipes},
+    {"GetEditorID", 2, "bd", c_edid},
+    {"GetIsPlayerOverencumbered", 0, "81", c_overweight},
+    {"Remap", 0, "0202020202", c_remap},
+    {"ShowPerkMenu", 0, "8180", c_perk_browser},
+    {"SetFontFile", 0, "0100", c_font_file},
+    {"WeaponHasModType", 0, "3d01", c_mod_type},
+    {"EquippedWeaponHasModType", 0, "01", c_equipped_mod},
+    {"IsEquippedWeaponScoped", 0, "", c_has_scope},
+    {"CalculateShotsPerSec", 0, "3d", c_shots_sec},
+    {"SetWeaponFlag", 0, "0101bd", c_weapon_bit},
+    {"GetAngleEx", 0, "2d2d2d81", c_angles_out},
+    {"SetAngleEx", 0, "02020281", c_angles_in},
+    {"SetOnControlUpEventHandler", 0, "3d0181", c_control_up},
+    {"SetOnMouseoverChangeEventHandler", 0, "3d0181", c_mouseover},
+    {"SetJohnnyOnKeyboardControllerSelectionChangeEventHandler", 0, "013d0181", c_ui_delta},
+    {"SetJohnnyOnSleepWaitEventHandler", 0, "013d0181", c_sleep_wait},
+    {"GetActiveUIComponentID", 0, "", c_selected_id},
+    {"GetActiveUIComponentName", 2, "", c_tile_name},
+    {"GetActiveUIComponentFullName", 2, "", c_tile_path},
+    {"GetHardcoreStageThreshold", 0, "3d", c_read_threshold},
+    {"GetNifBlockScale", 0, "0081", c_nif_scale},
+    {"SetNifBlockScale", 0, "000281", c_set_nif_scale},
+    {"SetNifBlockFlag", 0, "00010181", c_nif_flag},
+    {"GetNifBlockTranslationAlt", 0, "002d2d2d8181", c_nif_trans_out},
+    {"GetCameraMovement", 0, "2d2d", c_camera_movement},
+    {"ReloadEquippedModels", 0, "81", c_reload_models},
+    {"SetOnAuxTimerUpdateHandler", 0, "013d00bd", c_timer_update},
+    {"AuxTimerTimeElapsed", 0, "00bd", c_elapsed},
+    {"AuxTimerTimeToCountdown", 0, "00bd", c_duration},
+    {"AuxiliaryVariableSetFromArray", 0, "0001bd", c_aux_from_array},
+    {"GetINISectionNames", 3, "80", c_ini_names},
+    {"GetINIStringOrDefault_Cached", 2, "008080", fme_showoff_string},
+    {"RefMapArrayGetString", 2, "00bd", c_map_string},
+    {"RefMapArraySetString", 0, "0000bd", c_map_set_string},
+    {"IsEquippedWeaponRanged", 0, "", c_ranged},
+    {"SetNifBlockTranslation", 0, "000202028181", c_set_nif_trans},
+    {"SetNifBlockRotation", 0, "000202028181", c_set_nif_rot},
+    {"GetNifBlockRotation", 3, "008181", c_get_nif_rot},
+    {"ModelHasBlock", 0, "3d008282828282828282828282828282828282828282", c_model_block},
+    {"InsertNode", 0, "3d010082828282828282828282828282828282828282", c_insert_node},
+    {"SetOnAuxTimerStopHandler", 0, "013d00bd", c_timer_handler},
+    {"AuxTimerStart", 0, "00ac81bd", c_timer_start},
+    {"AuxTimerStop", 0, "0081bd", c_timer_stop},
+    {"AuxTimerTimeLeft", 0, "00bd", c_timer_left},
+    {"SetOnControlDownEventHandler", 0, "3d0181", c_control_down},
+    {"SetJohnnyOnSettingsUpdateEventHandler", 0, "013d81", c_settings_update},
+    {"SetOnMenuClickEventHandler", 0, "3d0100", c_click_handler},
+    {"StewVal", 0, "00", fme_stew_val},
+    {"ReadFromJSONFile", 0, "0080818181", fme_read_json},
+    {"MoveToCell", 0, "3d020202", c_move_cell},
+    {"PlayIdleEx", 0, "b0", c_play_idle},
+    {"TravelToRef", 0, "0481", c_travel_ref},
+    {"PushActorAwayAlt", 0, "0282828281", c_push_away},
+    {"GetDetectingActors", 3, "", c_detecting},
+    {"TogglePlayerSneaking", 0, "01", c_toggle_sneak},
+    {"ApplyEasingAlt", 0, "2c0101", c_easing_alt},
+    {"ApplyEasing", 0, "2c0001", c_easing},
+    {"SetOnDialogTopicEventHandler", 0, "3d013d", c_on_topic},
+    {"SetOnQuestStageEventHandler", 0, "3d010e0181", c_on_stage},
+    {"SetOnNoteAddedEventHandler", 0, "3d01", c_on_note},
+    {"SetFormDescription", 0, "3d008282828282828282828282828282828282828282", c_set_description},
+    {"GetFormDescription", 2, "3d", c_form_desc},
+    {"SetMessageDisabled", 0, "3d01", c_disable_message},
+    {"SetEnableParent", 0, "84", c_enable_parent},
+    {"InjectUIComponent", 0, "00008282828282828282828282828282828282828282", c_inject_component},
+    {"GetFilesInFolder", 3, "0080", c_files_in_folder},
+    {"GetFoldersInFolder", 3, "0080", c_folders_in_folder},
+    {"GetINISection", 3, "008081", c_ini_section},
+    {"AssignKeyword", 0, "3d00", c_assign_keyword},
+    {"HasKeyword", 0, "3d00", c_has_keyword},
+    {"GetKeywordForms", 3, "00", c_keyword_forms},
+    {"GetHasContact", 0, "3d", c_contact},
+    {"GetMapMarkerRep", 1, "", c_marker_rep},
+    {"SetMapMarkerRep", 0, "bd", c_set_marker_rep},
+    {"SetMapMarkerName", 0, "00", c_marker_name},
+    {"GetPCMovedCell", 0, "", c_cell_changed},
+    {"GetMerchantContainer", 1, "", c_merchant},
+    {"GetFollowers", 3, "", c_followers},
+    {"SetOwnershipTemp", 0, "bdbd", c_owner_temp},
+    {"SetLinkedReference", 0, "84", c_link_ref},
+    {"SetLockedOut", 0, "0184", c_locked_out},
+    {"GetActiveMenuMode", 0, "", c_active_menu},
+    {"GetMenuTargetRef", 1, "01", c_menu_target},
+    {"GetRecipeMenuSelection", 1, "", c_recipe_selection},
+    {"GetPipBoyMode", 0, "", c_pip_mode},
+    {"GetIsPoisoned", 0, "", c_poisoned},
+    {"GetDebugModeState", 0, "01", c_debug_mode},
+    {"IsPCInCombat", 0, "", c_combat_pc},
+    {"IsCompassHostile", 0, "", c_compass_hostile},
+    {"IsAttacking", 0, "", c_attacking},
+    {"SetActorTiltAngle", 0, "0802", c_tilt},
+    {"GetGroundMaterial", 0, "", c_ground},
+    {"GetAlwaysRun", 0, "", c_get_run},
+    {"SetAlwaysRun", 0, "0181", c_set_run},
+    {"GetThresholdedActorValue", 0, "05", c_clamped_av},
+    {"Lerp", 0, "020202", c_lerp},
+    {"AuxiliaryVariableGetAsArray", 3, "00bd", c_aux_array},
+    {"BaseAddItem", 0, "3d01bd", c_baseadd},
+    {"BaseRemoveItem", 0, "3d01bd", c_baseremove},
+    {"BaseGetItemCount", 0, "3dbd", c_basecount},
+    {"GetBaseFactionRank", 0, "3dbd", c_base_rank},
+    {"SetBaseFactionRank", 0, "3d01bd", c_set_rank},
+    {"ToggleCreatureModel", 0, "0001bd", c_toggle_model},
+    {"LeveledListHasFormDeep", 0, "3d3d", c_level_has},
+    {"LeveledListRemoveForm", 0, "3d3d", c_level_remove},
+    {"LeveledListReplaceForm", 0, "3d3d3d", c_level_replace},
+    {"GetNumLevItems", 0, "3d", c_level_count},
+    {"GetNthLevItemLevel", 0, "3d01", c_level_get},
+    {"SetNthLevItemLevel", 0, "3d0101", c_level_set},
+    {"SetObjectiveText", 0, "3d010082828282828282828282828282828282828282", c_set_objective},
+    {"LNSetName", 0, "00bd", c_ln_name},
+    {"GetValueAlt", 0, "bd", c_value_alt},
+    {"GetCurrentWeather", 1, "", c_current_weather},
+    {"GetOutgoingWeather", 1, "", c_outgoing_weather},
+    {"GetWeatherTraitNumeric", 0, "3d01", c_weather_trait},
+    {"SetImageSpaceTrait", 0, "3d0102", c_image_trait},
+    {"SetImageSpaceModTrait", 0, "3d0102", c_image_mod_trait},
+    {"SetWorldspaceImagespace", 0, "3dbd", c_world_image},
+    {"GetGlobalVariable", 0, "13", c_global_read},
+    {"SetGlobalValue", 0, "0002", c_global_write},
+    {"SetBaseKarma", 0, "01bd", c_set_karma},
+    {"GetActorVoiceType", 1, "bd", c_voice_type},
+    {"SetCreatureDamage", 0, "01bd", c_creature_damage},
+    {"SetHardcoreStageThreshold", 0, "3d01", c_hc_threshold},
+    {"SetPerkFlag", 0, "3d0101", c_set_perk_flag},
+    {"SetPerkLevel", 0, "3d01", c_set_perk_level},
+    {"GetPerkLevel", 0, "3d", c_get_perk_level},
+    {"SetCellFlag", 0, "3d0101", c_cell_flag},
+    {"SetMessageFlags", 0, "3d01", c_message_flags},
+    {"SetMessageDisplayTime", 0, "3d01", c_set_message_time},
+    {"GetChallengeType", 0, "3d", c_challenge_type},
+    {"GetChallengeInterval", 0, "3d", c_challenge_interval},
+    {"SetChallengeInterval", 0, "3d01", c_set_challenge_interval},
+    {"SetRecipeSubcategory", 0, "3d3d", c_recipe_category},
+    {"GetRecipeOutputForms", 3, "3d", c_recipe_outputs},
+    {"SetWeaponItemMod", 0, "3d01bd", c_weapon_item_mod},
+    {"SetContainerRespawns", 0, "01bd", c_container_respawn},
+    {"IsArmorAddon", 0, "3d", c_armor_addon},
+    {"SetDelayElapsed", 0, "3d02", c_delay_elapsed},
+    {"GetINIFloatOrDefault_Cached", 0, "008082", fme_showoff_read},
+    {"ClearFileCacheShowOff", 0, "0001", fme_showoff_clear},
+    {"SaveCachedIniFile", 0, "00", fme_showoff_save},
+    {"RewardXPExact", 0, "01", c_exact_xp},
+    {"SetJohnnyOnCompleteQuestEventHandler", 0, "013d81bd", c_complete},
+    {"GetReferenceFlag", 0, "01", c_ref_flag},
+    {"SetReferenceFlag", 0, "0101", c_change_ref_flag},
+    {"SetPersistent", 0, "01", c_persist_ref},
+    {"GetProjectileFlag", 0, "3d01", c_projectile_flag},
+    {"SetProjectileFlag", 0, "3d0101", c_set_projectile_flag},
+    {"SetWorldspaceFlag", 0, "3d0101", c_world_flag},
+    {"GetProjectileExplosion", 1, "3d", c_get_proj_expl},
+    {"SetProjectileExplosion", 0, "3dbd", c_set_proj_expl},
+    {"GetAmmoProjectile", 1, "3d", c_ammo_proj},
+    {"GetExplosionTraitNumeric", 0, "3d01", c_explosion_number},
+    {"GetExplosionTraitForm", 1, "3d01", c_explosion_form},
+    {"GetProjectileRefWeapon", 1, "", c_projectile_weapon},
+    {"SetProjectileRefSource", 0, "84", c_proj_source_set},
+    {"SetDetonationTimer", 0, "02", c_detonation},
+    {"GetWeaponSound", 1, "3d01", c_sound_get},
+    {"SetWeaponSound", 0, "3d01bd", c_sound_set},
+    {"SetWeaponShellCasingModel", 0, "3d00", c_shell_model},
+    {"GetNthPerkEntryFunction", 0, "2701", c_perk_function},
+    {"GetNthPerkEntryValue2", 0, "2701", c_perk_get2},
+    {"SetNthPerkEntryValue2", 0, "3d0102", c_perk_set2},
+    {"GetNthEffectTraitNumeric", 0, "3d0101", c_effect_number},
+    {"SetNthEffectBase", 0, "3d013d", c_effect_base_set},
+    {"GetActorTemplateFlag", 0, "0199", c_template_mask},
+    {"GetSkeletonModel", 2, "19", c_skeleton},
+    {"GetIsRagdolled", 0, "", c_ragdolled},
+    {"CrippleLimb", 0, "0184", c_cripple},
+    {"GetActorsByProcessingLevel", 3, "01", c_actor_level_list},
+    {"GetTempEffects", 3, "", c_temp_effects},
+    {"SetItemRefCurrentHealth", 0, "0281", c_item_health},
+    {"GetNoUnequip", 0, "", c_no_unequip},
+    {"GetEquippedData", 3, "01", c_slot_data},
+    {"SetEquippedData", 0, "018181", c_restore_slot},
+    {"ar_Cat", 0, "010181", c_array_cat},
+    {"RefMapArrayGetType", 0, "00bd", c_map_type},
+    {"RefMapArrayGetFloat", 0, "00bd", c_map_float},
+    {"RefMapArrayGetRef", 1, "00bd", c_map_ref},
+    {"RefMapArraySetFloat", 0, "0002bd", c_map_set_float},
+    {"RefMapArraySetRef", 0, "003dbd", c_map_set_ref},
+    {"RefMapArrayGetKeys", 3, "00", c_map_keys},
+    {"RefMapArrayDestroy", 0, "00", c_map_drop},
+    {"EditorIDToFormID", 1, "00", c_editor_lookup},
+    {"GetDefaultMessageTime", 0, "", c_message_time},
+    {"SetJohnnyOnStopQuestEventHandler", 0, "013d81bd", c_stop_quest},
+    {"SetJohnnyOnAddPerkEventHandler", 0, "013d81bd", c_add_perk},
+    {"SetJohnnyOnRemovePerkEventHandler", 0, "013d81bd", c_remove_perk},
+    {"SetOnActorValueChangeEventHandler", 0, "013d8181", c_player_av},
+    {"SetOnProcessLevelChangeEventHandler", 0, "013d81bd81", c_proc_level},
+    {"SetOnAnimActionEventHandler", 0, "3d013d01", c_anim_action},
+    {"SetOnPlayGroupEventHandler", 0, "3d013d0a", c_play_group},
+    {"SetOnRagdollEventHandler", 0, "3d01", c_on_ragdoll},
+    {"SetOnCriticalHitEventHandler", 0, "3d01bdbdbd", c_on_crit},
     {"SetGameMainLoopCallback", 0, "3d818181", c_mainloop},
     {"SetOnKeyDownEventHandler", 0, "3d0181", c_keydown},
     {"SetOnKeyUpEventHandler", 0, "3d0181", c_keyup},
@@ -3151,7 +7679,7 @@ static const struct {
     {"Console", 0, "008282828282828282828282828282828282828282", c_console},
     {"SetUIFloatGradual", 0, "0082828281", c_uigradual},
     {"ToggleHUDCursor", 0, "81", c_hudcursor},
-    {"GetCursorPos", 0, "08", c_getcursorpos},
+    {"GetCursorPos", 0, "0881", c_getcursorpos},
     {"SetCursorPos", 0, "0202", c_setcursorpos},
     {"fAtan2", 0, "0202", c_fatan2},
     {"GetDistance3D", 0, "04", c_distance3d},
@@ -3169,7 +7697,9 @@ static const struct {
     {"GetNumAmmoEffects", 0, "3d", c_numammoeffects},
     {"GetNthAmmoEffect", 1, "3d01", c_nthammoeffect},
     {"GetAmmoEffectTraitNumeric", 0, "3d01", c_ammoeffecttrait},
-    {"GetArmorClass", 0, "3d", c_armorclass},
+    {"GetArmorClass", 0, "83", c_armorclass},
+    {"GetInFactionList", 0, "25", c_in_faction_list},
+    {"GetRadiationLevelAlt", 0, "", c_radiation},
     {"IsComponentLoaded", 0, "00", c_componentloaded},
     {"GetUIString", 2, "00", c_getuistring},
     {"ClickMenuButton", 0, "0081", c_clickmenubutton},
@@ -3326,6 +7856,50 @@ static const struct {
     {"IsButtonDisabled", 0, "01", c_none1},
     {"IsStickDisabled", 0, "01", c_none1},
     {"SetStickDisabled", 0, "0101", c_none2},
+    // ShowOff NVSE 1.82+
+    {"ToANSIChar", 2, "0181", c_toansichar},
+    {"GetSpellUsageNumEx", 0, "3d", c_getspellusagenumex},
+    // VNV Extended Phase 2A: movement, sleep/wait, AuxStringMapArray and MCMExtender commands
+    {"ReleaseButton", 0, "01", c_release_button},
+    {"IsHostilesNearby", 0, "", c_is_hostiles_nearby},
+    {"IsAiming", 0, "", c_is_aiming},
+    {"IsBlockingOrAiming", 0, "", c_is_blocking_or_aiming},
+    {"GetSleepWaitMenuState", 0, "", c_get_sleep_wait_menu_state},
+    {"AuxStringMapArrayGetSize", 0, "00bd", c_auxsmap_size},
+    {"AuxStringMapArrayGetValueType", 0, "0000bd", c_auxsmap_type},
+    {"AuxStringMapArrayGetFloat", 0, "0000bd", c_auxsmap_getflt},
+    {"AuxStringMapArrayGetRef", 1, "0000bd", c_auxsmap_getref},
+    {"AuxStringMapArrayGetString", 2, "0000bd", c_auxsmap_getstr},
+    {"AuxStringMapArrayGetKeys", 3, "00bd", c_auxsmap_keys},
+    {"AuxStringMapArrayGetAsArray", 3, "00bd", c_auxsmap_asarr},
+    {"AuxStringMapArraySetFromArray", 0, "0001bd", c_auxsmap_fromarr},
+    {"AuxStringMapArraySetFloat", 0, "000002bd", c_auxsmap_setflt},
+    {"AuxStringMapArraySetRef", 0, "00003dbd", c_auxsmap_setref},
+    {"AuxStringMapArraySetString", 0, "000000bd", c_auxsmap_setstr},
+    {"AuxStringMapArrayEraseKey", 0, "0000bd", c_auxsmap_erase},
+    {"AuxStringMapArrayDestroy", 0, "00bd", c_auxsmap_destroy},
+    {"GetJohnnyPatch", 0, "01", c_get_johnny_patch},
+    {"GetStringSetting", 2, "00", c_get_string_setting},
+    {"IsBaseForm", 0, "bd", c_is_base_form},
+    {"SetGlobalVariable", 0, "1302", c_set_global_variable},
+    {"SetValueAlt", 0, "3d01", c_set_value_alt},
+    {"ClickMenuTile", 0, "00", c_click_menu_tile},
+    {"SetScriptDisabled", 0, "3d01", c_set_script_disabled},
+    {"GetStringUIDimensions", 0, "0001022d2d2d", c_get_string_ui_dimensions},
+    {"ListAddArray", 0, "00018181", fme_list_add_array},
+    {"RunScriptSnippet", 0, "01008282828282828282828282828282828282828282", c_run_script_snippet},
+    // VNV Extended Phase 2B: PipBoyUITweaks and UII commands
+    {"GetBaseActorValueAlt", 0, "05bd", c_get_base_actor_value_alt},
+    {"GetLevelUpMenuPoints", 0, "01", c_get_level_up_menu_points},
+    {"GetEquippedItemRefs", 3, "81", c_get_equipped_item_refs},
+    {"GetEquippedWeaponRef", 1, "", c_get_equipped_weapon_ref},
+    {"GetCalculatedEquippedWeight", 0, "8181", c_get_calculated_equipped_weight},
+    {"GetCalculatedItemValue", 0, "", c_get_calculated_item_value},
+    {"GetArmorEffectiveDT", 0, "", c_get_armor_effective_dt},
+    {"GetArmorEffectiveDR", 0, "", c_get_armor_effective_dr},
+    {"GetAddictionEffect", 1, "3d", c_get_addiction_effect},
+    {"GetAddictionChance", 0, "3d", c_get_addiction_chance},
+    {"GetIngestibleFlag", 0, "3d01", c_get_ingestible_flag},
 };
 static uint8_t ret_of[0x8000];
 int fme_knvse_ret_type(uint16_t op);   // fme_knvse.c
@@ -3334,6 +7908,72 @@ int fme_plugin_ret_type(uint16_t op) {
     if (k >= 0) return k;
     return op < 0x8000 ? ret_of[op] : 0;
 }
+static const struct { const char *name, *alias; } plugin_aliases[] = {
+    {"SetJohnnyOnCrosshairEventHandler", "SetOnCrosshairEventHandler"},
+    {"GetWeaponHasFlag", "WeaponHasFlag"},
+    {"ApplyEasingAlt", "EaseAlt"},
+    {"HasINISetting_Cached", "HasINISettingC"},
+    {"RefMapArrayErase", "RefMapErase"},
+    {"GetFilesInFolder", "GetFiles"},
+    {"GetIsPlayerOverencumbered", "IsPCOverencumbered"},
+    {"AuxiliaryVariableGetAsArray", "AuxVarGetAsArr"},
+    {"AuxiliaryVariableSetFromArray", "AuxVarSetFromArr"},
+    {"AuxiliaryVariableGetRef", "AuxVarGetRef"},
+    {"AuxiliaryVariableSetRef", "AuxVarSetRef"},
+    {"AuxiliaryVariableGetSize", "AuxVarSize"},
+    {"AuxiliaryVariableGetType", "AuxVarType"},
+    {"GetNifBlockScale", "GetNifScale"},
+    {"ReloadEquippedModels", "ReloadModels"},
+    {"SetOnAuxTimerUpdateHandler", "SetOnTimerUpdateHandler"},
+    {"SetJohnnyOnKeyboardControllerSelectionChangeEventHandler", "SetOnKBCTrlUIDeltaHandler"},
+    {"AuxiliaryVariableGetString", "AuxVarGetStr"},
+    {"AuxiliaryVariableSetString", "AuxVarSetStr"},
+    {"RefMapArrayGetString", "RefMapGetStr"},
+    {"RefMapArraySetString", "RefMapSetStr"},
+    {"SetGameMainLoopCallback", "SGMLC"},
+    {"SetJohnnyOnSettingsUpdateEventHandler", "SetOnSettingsUpdateEventHandler"},
+    {"SetOnAuxTimerStopHandler", "SetOnTimerStopHandler"},
+    {"GetINIStringOrDefault_Cached", "GetINIString_Cached"},
+    {"ReadFromJSONFile", "ReadFromJSON"},
+    {"GetThresholdedActorValue", "GetThresholdAV"},
+    {"AuxiliaryVariableErase", "AuxVarErase"},
+    {"AuxiliaryVariableGetFloat", "AuxVarGetFlt"},
+    {"AuxiliaryVariableSetFloat", "AuxVarSetFlt"},
+    {"GetINIFloatOrDefault_Cached", "GetINIFloat_Cached"},
+    {"ClearFileCacheShowOff", "CloseFileSO"},
+    {"SaveCachedIniFile", "SaveCachedIni"},
+    {"GetReferenceFlag", "GetRefFlag"},
+    {"SetReferenceFlag", "SetRefFlag"},
+    {"GetDefaultMessageTime", "GetDMT"},
+    {"GetEquippedData", "GetEqData"},
+    {"SetEquippedData", "SetEqData"},
+    {"RefMapArrayGetType", "RefMapGetType"},
+    {"RefMapArrayGetFloat", "RefMapGetFlt"},
+    {"RefMapArrayGetRef", "RefMapGetRef"},
+    {"RefMapArraySetFloat", "RefMapSetFlt"},
+    {"RefMapArraySetRef", "RefMapSetRef"},
+    {"RefMapArrayGetKeys", "RefMapKeys"},
+    {"RefMapArrayDestroy", "RefMapDestroy"},
+    {"SetJohnnyOnStopQuestEventHandler", "SetOnStopQuestEventHandler"},
+    {"SetJohnnyOnCompleteQuestEventHandler", "SetOnCompleteQuestEventHandler"},
+    {"SetJohnnyOnAddPerkEventHandler", "SetOnAddPerkEventHandler"},
+    {"SetJohnnyOnRemovePerkEventHandler", "SetOnRemovePerkEventHandler"},
+    {"StewVal", "StewieGetValue"},
+    {"AuxStringMapArrayGetSize", "AuxStringMapGetSize"},
+    {"AuxStringMapArrayGetValueType", "AuxStringMapGetType"},
+    {"AuxStringMapArrayGetFloat", "AuxStringMapGetFlt"},
+    {"AuxStringMapArrayGetRef", "AuxStringMapGetRef"},
+    {"AuxStringMapArrayGetString", "AuxStringMapGetStr"},
+    {"AuxStringMapArrayGetKeys", "AuxStringMapGetKeys"},
+    {"AuxStringMapArrayGetAsArray", "AuxStringMapGetAsArr"},
+    {"AuxStringMapArraySetFromArray", "AuxStringMapSetFromArr"},
+    {"AuxStringMapArraySetFloat", "AuxStringMapSetFlt"},
+    {"AuxStringMapArraySetRef", "AuxStringMapSetRef"},
+    {"AuxStringMapArraySetString", "AuxStringMapSetStr"},
+    {"AuxStringMapArrayEraseKey", "AuxStringMapEraseKey"},
+    {"AuxStringMapArrayDestroy", "AuxStringMapDestroy"},
+    {"GetFormFromMod", "GFFM"},
+};
 // fills cmd (and p: up to 22 parameters) when this file implements the command
 int fme_plugin_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p) {
     fx = fme_api();
@@ -3350,8 +7990,12 @@ int fme_plugin_impl(const char *name, uint16_t op, FMECommand *cmd, FMEParam *p)
             cmd->nparams = n;
             cmd->params = p;
             cmd->execute = impl[i].fn;
+            for (size_t j = 0; j < sizeof plugin_aliases / sizeof plugin_aliases[0]; ++j)
+                if (!strcasecmp(name, plugin_aliases[j].name)) cmd->short_name = plugin_aliases[j].alias;
             if (op < 0x8000) ret_of[op] = (uint8_t)impl[i].ret;
-            return 1;
+            return cmd->execute == fme_showoff_read || cmd->execute == fme_showoff_clear || cmd->execute == fme_showoff_save ||
+                   cmd->execute == fme_stew_val || cmd->execute == fme_read_json || cmd->execute == fme_showoff_string ||
+                   cmd->execute == fme_list_add_array ? 2 : 1;
         }
     int fme_knvse_impl(const char *, uint16_t, FMECommand *, FMEParam *);   // kNVSE's (fme_knvse.c)
     return fme_knvse_impl(name, op, cmd, p);
@@ -3360,5 +8004,7 @@ int fme_plugin_has(const char *name) {   // for the mod manager's compatibility 
     for (size_t i = 0; i < sizeof impl / sizeof impl[0]; i++)
         if (!strcasecmp(impl[i].name, name)) return 1;
     int fme_knvse_has(const char *);
+    for (size_t j = 0; j < sizeof plugin_aliases / sizeof plugin_aliases[0]; ++j)
+        if (!strcasecmp(name, plugin_aliases[j].alias)) return 1;
     return fme_knvse_has(name);
 }

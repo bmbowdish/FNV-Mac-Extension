@@ -210,6 +210,7 @@ static void scan_plugin(const char *path, int self) {
 }
 static void build_edids(void) {
     if (nedids) return;
+    if (!fx) fx = fme_api();
     uint32_t d = rds32(FNV_DATA_HANDLER);
     if (!d) return;
     for (uint32_t i = 0; i < rds32(d + 0x218) && i < 255; i++) {
@@ -219,6 +220,8 @@ static void build_edids(void) {
         snprintf(p, sizeof p, "%s/Data/%s", rt_game_dir, (const char *)gp(f + 0x20));
         scan_plugin(p, (int)i);
     }
+    edid_add("BobbyPin", 0x0au);   // FalloutNV.exe built-in EDID for Lockpick (0x0A), used by MCMExtender
+    edid_add("UMON", 0x14fu);      // FalloutNV.exe built-in MGEF "Usage Monitor Effect" (0x14F), used by PipBoyUITweaks
     qsort(edids, (size_t)nedids, sizeof *edids, edid_cmp);
     fx->log("source scripts: %d editor IDs from %u plugins", nedids, rds32(d + 0x218));
 }
@@ -310,7 +313,7 @@ static const char *assignment(const char *p, const char *end) {
         w[n++] = *q++;
     w[n] = 0;
     if (fme_is_command(w) || !strcasecmp(w, "set") || !strcasecmp(w, "if") || !strcasecmp(w, "elseif") ||
-        !strcasecmp(w, "return"))
+        !strcasecmp(w, "return") || !strcasecmp(w, "end"))
         return NULL;
     int depth = 0, inq = 0;
     for (; q < end; q++) {
@@ -321,7 +324,7 @@ static const char *assignment(const char *p, const char *end) {
         else if (*q == ']' || *q == ')')
             depth--;
         else if (!depth && *q == '=') {
-            if (q + 1 < end && q[1] == '=') return NULL;
+            if (q + 1 < end && (q[1] == '=' || q[1] == '>')) return NULL;
             if (q > p && strchr("!<>", q[-1])) return NULL;
             return q > p && strchr(":+-*/^|&%", q[-1]) ? q - 1 : q;
         } else if (!depth && (*q == ' ' || *q == '\t')) {
@@ -390,14 +393,71 @@ static int first_is_nvse(const char *p, const char *end) {   // a line whose com
 }
 // lambda parameters declared in place ("{int x, ref r} => ...", "begin function {int x}" inside an expression) become
 // declarations after the script's first line, the braces keeping the names
+static int hoisted_seen(char (*seen)[64], int *nseen, const char *name, size_t len) {
+    if (len == 0 || len >= 64) return 0;
+    for (int i = 0; i < *nseen; i++)
+        if (strlen(seen[i]) == len && !strncasecmp(seen[i], name, len)) return 1;
+    if (*nseen < 128) {
+        memcpy(seen[*nseen], name, len);
+        seen[*nseen][len] = 0;
+        (*nseen)++;
+    }
+    return 0;
+}
+static int src_declares_var(const char *src, const char *name, size_t len) {
+    static const char *types[] = {"short", "long", "int", "float", "ref", "reference", "array_var", "string_var"};
+    for (const char *p = src; *p;) {
+        const char *nl = strchr(p, '\n'), *end = nl ? nl : p + strlen(p);
+        const char *q = p;
+        while (q < end && (*q == ' ' || *q == '\t' || *q == '\r')) q++;
+        if (q < end && *q != ';') {
+            for (unsigned i = 0; i < 8; i++) {
+                if (!word_is(q, types[i])) continue;
+                const char *v = q + strlen(types[i]);
+                while (v < end && (*v == ' ' || *v == '\t')) v++;
+                const char *ve = v;
+                while (ve < end && (isalnum((unsigned char)*ve) || *ve == '_')) ve++;
+                if ((size_t)(ve - v) == len && !strncasecmp(v, name, len)) return 1;
+                break;
+            }
+        }
+        p = nl ? nl + 1 : end;
+    }
+    return 0;
+}
 static char *hoist_params(const char *src) {
     static const char *types[] = {"short", "long", "int", "float", "ref", "reference", "array_var", "string_var"};
     size_t n = strlen(src), cap = n * 2 + 256, o = 0, dn = 0;
     char *body = malloc(cap), *decl = malloc(cap);
+    char seen[128][64];
+    int nseen = 0;
     int any = 0, inq = 0;
     for (const char *p = src; *p;) {
         if (*p == '"') inq = !inq;
         if (*p == '\n') inq = 0;
+        // Typed output variables inside an argument, e.g. GetCameraMovement (float x) (float y).
+        if (*p == '(' && !inq) {
+            const char *q = p + 1;
+            for (unsigned i = 0; i < 8; ++i) {
+                if (!word_is(q, types[i])) continue;
+                const char *v = q + strlen(types[i]);
+                while (*v == ' ' || *v == '\t') v++;
+                const char *end = v;
+                while (isalnum((unsigned char)*end) || *end == '_') end++;
+                const char *eq = end;
+                while (*eq == ' ' || *eq == '\t') eq++;
+                int assign = *eq == '=' && eq[1] != '=';
+                if (end == v || (!assign && *end != ')')) break;
+                if (assign) body[o++] = '(';
+                if (!hoisted_seen(seen, &nseen, v, (size_t)(end - v)) && !src_declares_var(src, v, (size_t)(end - v)))
+                    dn += (size_t)sprintf(decl + dn, "%.*s\r\n", (int)(end-q), q);
+                o += (size_t)sprintf(body + o, "%.*s", (int)(end-v), v);
+                any = 1;
+                p = assign ? end : end + 1;
+                break;
+            }
+            if (p != q - 1) continue;
+        }
         if (*p == '{' && !inq) {
             const char *e = p + 1;
             while (*e && *e != '}' && *e != '\n')
@@ -426,7 +486,8 @@ static char *hoist_params(const char *src) {
                     while (ne < e && (isalnum((unsigned char)*ne) || *ne == '_'))
                         ne++;
                     if (ne > nm && q > w) {
-                        dn += (size_t)sprintf(decl + dn, "%.*s %.*s\r\n", (int)(q - w), w, (int)(ne - nm), nm);
+                        if (!hoisted_seen(seen, &nseen, nm, (size_t)(ne - nm)) && !src_declares_var(src, nm, (size_t)(ne - nm)))
+                            dn += (size_t)sprintf(decl + dn, "%.*s %.*s\r\n", (int)(q - w), w, (int)(ne - nm), nm);
                         o += (size_t)sprintf(body + o, "%s%.*s", first ? "" : ", ", (int)(ne - nm), nm);
                         first = 0;
                         any = 1;
@@ -555,7 +616,23 @@ static char *extract_lambdas(const char *src) {
 }
 static char *translate2(const char *src);
 char *fme_translate(const char *src) {
-    char *h = hoist_params(src);
+    // Preserve line numbers while removing NVSE block comments. Quoted
+    // paths and semicolon comments may contain literal comment delimiters.
+    char *clean = strdup(src);
+    int quoted = 0, block = 0, comment = 0;
+    for (char *p = clean; *p; p++) {
+        if (*p == '\r' || *p == '\n') { quoted = comment = 0; continue; }
+        if (block) {
+            if (*p == '*' && p[1] == '/') { block = 0; *p++ = ' '; }
+            *p = ' ';
+        } else if (!comment) {
+            if (*p == '"') quoted = !quoted;
+            if (!quoted && *p == ';') comment = 1;
+            if (!quoted && *p == '/' && p[1] == '*') { block = 1; *p++ = ' '; *p = ' '; }
+        }
+    }
+    char *h = hoist_params(clean);
+    free(clean);
     char *t = translate2(h);
     free(h);
     char *x = extract_lambdas(t);
@@ -574,6 +651,11 @@ static char *translate2(const char *src) {
         const char *p = l;
         while (p < e && (*p == ' ' || *p == '\t'))
             p++;
+        if (word_is(p, "let")) { p += 3; while (p < e && isspace((unsigned char)*p)) p++; }
+        if (word_is(p, "foreach")) {
+            p += 7;
+            while (p < e && (*p == ' ' || *p == '\t')) p++;
+        }
         const char *types[] = {"short", "long", "int", "float", "ref", "reference", "array_var", "string_var"};
         for (size_t t = 0; t < 8; t++)
             if (word_is(p, types[t])) {
@@ -611,12 +693,44 @@ static char *translate2(const char *src) {
         while (end > p && (end[-1] == ' ' || end[-1] == '\t'))
             end--;
         int missing = 0;
-        if (word_is(p, "int") || word_is(p, "array_var") || word_is(p, "string_var")) {
-            const char *v = p;
-            while (v < end && !isspace((unsigned char)*v))
-                v++;
-            APP("long");
-            APPN(v, (size_t)(end - v));
+        // NVSE accepts inline declarations. The game needs a declaration
+        // and a separate assignment, or a declared iterator for ForEach.
+        int loop_decl = word_is(p, "foreach");
+        const char *type = p;
+        if (word_is(p, "let")) {
+            type += 3;
+            while (type < end && isspace((unsigned char)*type)) type++;
+        }
+        if (loop_decl) {
+            type += 7;
+            while (type < end && isspace((unsigned char)*type)) type++;
+        }
+        int as_long = word_is(type, "int") || word_is(type, "array_var") || word_is(type, "string_var");
+        if (as_long || word_is(type, "ref") || word_is(type, "float") || word_is(type, "long") ||
+            word_is(type, "short") || word_is(type, "reference")) {
+            const char *v = type;
+            while (v < end && !isspace((unsigned char)*v)) v++;
+            if (as_long) APP("long");
+            else APPN(type, (size_t)(v - type));
+            while (v < end && isspace((unsigned char)*v)) v++;
+            const char *ve = v;
+            while (ve < end && (isalnum((unsigned char)*ve) || *ve == '_')) ve++;
+            const char *eq = ve;
+            while (eq < end && isspace((unsigned char)*eq)) eq++;
+            APP(" ");
+            if (loop_decl || (eq < end && (*eq == '=' || (*eq == ':' && eq[1] == '=')))) {
+                APPN(v, (size_t)(ve - v));
+                if (loop_decl) {
+                    APP("\r\nforeach ");
+                    APPN(v, (size_t)(end - v));
+                } else {
+                    APP("\r\nlet ");
+                    APPN(v, (size_t)(ve - v));
+                    APP(" :=");
+                    eq += *eq == ':' ? 2 : 1;
+                    APPN(eq, (size_t)(end - eq));
+                }
+            } else APPN(v, (size_t)(end - v));
         } else if (word_is(p, "let") || word_is(p, "print") || first_is_nvse(p, end) ||
                    first_is_ext(p, end)) {   // NVSE's own parser (fme_compile.c)
             APPN(p, (size_t)(end - p));
@@ -686,8 +800,13 @@ static char *translate2(const char *src) {
                 x++;
             int fv =
                 0;   // Quest.variable: the game's own compiler takes it, now that it finds the quest (fme_edid_hook)
-            if (word_is(x, "eval") ||
-                fv) {   // NVSE's expression: to eval's parser whole, as a string (fme_compile.c unwraps it)
+            // NVSE parenthesized command argument (e.g. "Player.GetAV (fItemStat) < iComp"): route through eval.
+            for (const char *q = x, *prev = NULL; q < end && !fv; q++) {
+                if (*q == '"') { while (++q < end && *q != '"') {} continue; }
+                if (*q == '(' && prev && (isalnum((unsigned char)*prev) || *prev == '_')) fv = 1;
+                if (*q != ' ' && *q != '\t') prev = q;
+            }
+            if (word_is(x, "eval") || end - x > 56 || fv) {   // NVSE's expression: to eval's parser whole, as a string (fme_compile.c unwraps it)
                 if (word_is(x, "eval")) x += 4;
                 while (x < end && (*x == ' ' || *x == '\t'))
                     x++;
@@ -733,6 +852,8 @@ static char *translate2(const char *src) {
 static int compile(uint32_t script, const char *text) {
     uint32_t one = 1, con = fx->call(FNV_CONSOLE, 1, &one), compiler = con ? rds32(con) : 0;
     if (!compiler) return 0;
+    extern int fme_source_compile;
+    fme_source_compile++;
     uint32_t cd = gcalloc(1, CD_SIZE), t = gstrdup(text);
     fx->call_this(FNV_CD_CTOR, cd, 0, NULL);
     wrs32(cd + 0x00, t);   // the source
@@ -741,8 +862,6 @@ static int compile(uint32_t script, const char *text) {
                            // itself, as for console lines (a whole script's compile leaves that to the editor)
     wrs32(cd + 0x4c, script);
     uint32_t a[2] = {script, cd};
-    extern int fme_source_compile;
-    fme_source_compile++;
     int ok = (int)(fx->call_this(FNV_COMPILE, compiler, 2, a) & 0xff);
     fme_source_compile--;
     fx->call_this(FNV_CD_DTOR, cd, 0, NULL);
@@ -1022,10 +1141,14 @@ uint32_t fme_compile_lambda(uint32_t parent_cd, const char *text, uint32_t *len)
     wrs32(cd + 0x2c, rds32(parent_cd + 0x2c));
     wrs32(cd + 0x34, rds32(parent_cd + 0x34));
     wrs32(cd + 0x38, rds32(parent_cd + 0x38));
+    // ScriptCompiler::Compile (0x5aeb90) reloads cd+0x34 and cd+0x38..0x39 from s2->info (+0x24, +0x28).
+    wrs32(s2 + 0x24, rds32(parent_cd + 0x34));
+    wrs32(s2 + 0x28, rds32(parent_cd + 0x38));
     memcpy(gp(cd + 0x3c), gp(parent_cd + 0x3c), 16);
     uint32_t jump = rds32(0x011cadbcu);   // the compiler's note of the begin block being compiled
     uint32_t a[2] = {s2, cd};
     int ok = (int)(fx->call_this(FNV_COMPILE, compiler, 2, a) & 0xff);
+    if (!ok) fx->log("source function failed to compile: %.480s", (const char *)gp(t));
     wrs32(0x011cadbcu, jump);
     wrs32(parent_cd + 0x28, rds32(cd + 0x28));
     wrs32(parent_cd + 0x2c, rds32(cd + 0x2c));
@@ -1039,9 +1162,44 @@ uint32_t fme_compile_lambda(uint32_t parent_cd, const char *text, uint32_t *len)
     *len = rds32(s2 + 0x20);
     return rds32(s2 + 0x30);
 }
+// The game's expression converter can only copy 64 bytes per command.
+// Use the same out-of-line representation as fme_compile.c for a compiled
+// "if eval ..." too. Keep the line length and all branch offsets intact.
+static void relocate_long_evals(uint32_t data, uint32_t size) {
+    if (!data || size > UINT32_MAX - data) return;
+    for (uint32_t at = 0; size - at >= 4;) {
+        uint32_t op = rds16(data + at);
+        if (op == 0x1c) {   // reference prefix
+            at += 4;
+            if (size - at < 4) return;
+            op = rds16(data + at);
+        }
+        uint32_t n = rds16(data + at + 2);
+        at += 4;
+        if (n > size - at) return;
+        uint32_t p = data + at;
+        at += n;
+        if ((op != 0x16 && op != 0x18) || n <= 58 || rds16(p + 2) != n - 4 ||
+            rds8(p + 4) != ' ' || rds8(p + 5) != 'X' || rds16(p + 6) != 0x153a ||
+            rds16(p + 8) != n - 10 || rds8(p + 10) != 1 || rds16(p + 11) != n - 11) continue;
+        uint32_t blob = gcalloc(1, n - 10);
+        if (!blob) return;
+        memcpy(gp(blob), gp(p + 10), n - 10);
+        wrs16(p + 2, 15);
+        wrs16(p + 8, 9);
+        wrs8(p + 10, 0xfe);
+        wrs32(p + 11, blob);
+        wrs32(p + 15, n - 10);
+    }
+}
 void fme_compile_sources(void) {
     fx = fme_api();
     build_edids();
+    for (int i = 0; i < nloaded; i++) {
+        uint32_t sc = loaded[i];
+        if (sc && rds8(sc + 4) == 17 && fx->lookup_form(rds32(sc + 0xc)) == sc)
+            relocate_long_evals(rds32(sc + 0x30), rds32(sc + 0x20));
+    }
     for (int i = 0; i < nsources; i++) {
         uint32_t sc = fx->lookup_form(sources[i].id);
         if (!sc || rds8(sc + 4) != 17 /* SCPT */) {

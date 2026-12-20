@@ -99,6 +99,9 @@ static void placeholder(CPU *c) {
     c->eax = 1;
 }   // an unassigned opcode: does nothing, succeeds
 
+static unsigned con_lines;
+static int api_is_console(void);
+static void print_query_result(uint16_t op, double result);
 static double last_result;
 static uint16_t last_op;
 static unsigned last_calls;   // the last FME command run: for the autorun's @t
@@ -108,7 +111,12 @@ static void exec_tramp(CPU *c, uintptr_t ctx) {
     uint32_t res = ARG(6);
     double r = 0;
     if (res) r = rdsd(res);
+    unsigned before = con_lines;
     int ok = cmd->fn(&call, &r);
+    // Console-only fallback for queries with no native output. Never echo a
+    // nested expression twice or send script results to the console in game.
+    if (ok && res && before == con_lines && cmd->op >= 0x1400 && cmd->op < FME_OWN_BASE &&
+        api_is_console()) print_query_result(cmd->op, r);
     if (res) wrsd(res, r);
     // The game remembers the last reference variable it resolved (per thread: script, index and variables at
     // +0x288 / +0x280 / +0x284 of the thread's block, the entry at +0x27c) and gives that entry again without looking
@@ -120,6 +128,58 @@ static void exec_tramp(CPU *c, uintptr_t ctx) {
     last_op = cmd->op;
     last_calls++;
     c->eax = ok ? 1 : 0;
+}
+
+// MenuMode 4: JIP LN NVSE's title-screen test. These are bytes in the game's menu-visibility table,
+// indexed by menu ID (Loading, Start and HUDMain). The StartMenu object at 0x011daac0 is the pause
+// menu, not the title screen, so testing its fields never identifies MenuMode 4 correctly.
+int fme_is_main_menu(void) {
+    uint32_t visibility = 0x011f308fu;
+    return rds8(visibility + 0x3efu) && rds8(visibility + 0x3f5u) && rds8(visibility + 0x3ecu);
+}
+
+static void menumode_echo(CPU *c, uint32_t menu_type, double v) {
+    if (!api_is_console()) return;
+    uint32_t words[2];
+    memcpy(words, &v, sizeof v);
+    uint32_t a[4] = {0x01034da0u, menu_type, words[0], words[1]};
+    guest_call(c, 0x00703c00u, 4, a);
+}
+
+static void menumode_cond_tramp(CPU *c) {
+    uint32_t this_obj = ARG(0), menu_type = ARG(1), arg2 = ARG(2), res = ARG(3);
+    if (menu_type == 4u) {
+        double v = fme_is_main_menu() ? 1.0 : 0.0;
+        if (res) wrsd(res, v);
+        menumode_echo(c, 4u, v);
+        c->eax = 1;
+        return;
+    }
+    uint32_t a[4] = {this_obj, menu_type, arg2, res};
+    c->eax = guest_call(c, 0x0059c380u, 4, a) & 0xffu;
+}
+
+static void menumode_exec_tramp(CPU *c) {
+    uint32_t params = ARG(0), data = ARG(1), this_obj = ARG(2), cont = ARG(3), script = ARG(4), locals = ARG(5),
+             res = ARG(6), offp = ARG(7);
+    uint32_t mt = gcalloc(1, 4);
+    uint32_t pa[8] = {params, data, offp, this_obj, cont, script, locals, mt};
+    uint32_t ok = guest_call(c, FNV_PARSE_PARAMS, 8, pa) & 0xffu;
+    uint32_t menu_type = rds32(mt);
+    gfree(mt);
+    if (!ok) {
+        c->eax = 0;
+        return;
+    }
+    if (menu_type == 4u) {
+        double v = fme_is_main_menu() ? 1.0 : 0.0;
+        if (res) wrsd(res, v);
+        menumode_echo(c, 4u, v);
+        c->eax = 1;
+        return;
+    }
+    uint32_t ea[4] = {0, menu_type, 0, res};
+    c->eax = guest_call(c, 0x0059c380u, 4, ea) & 0xffu;
 }
 
 // a host function the game can call as a command's (or a block type's) execute function
@@ -382,6 +442,25 @@ static int api_is_console(void) {
     return rds8(block + FNV_TLS_ECHO) != 0;
 }
 
+static void print_query_result(uint16_t op, double result) {
+    int fme_nvse_ret_type(uint16_t);
+    const char *fme_str_get(uint32_t);
+    uint32_t addr = rds32(entry(op) + E_NAME);
+    if (!addr) return;
+    const char *name = gp(addr);
+    if (strncasecmp(name, "Get", 3) && strncasecmp(name, "Is", 2) && strncasecmp(name, "Has", 3)) return;
+    int kind = fme_nvse_ret_type(op);
+    if (kind == 1) {
+        uint32_t id;
+        memcpy(&id, &result, sizeof id);
+        api_console_print("%s >> %08X", name, id);
+    } else if (kind == 2 && result >= 0 && result <= UINT32_MAX) {
+        const char *s = fme_str_get((uint32_t)result);
+        api_console_print("%s >> %s", name, s ? s : "");
+    } else if (kind == 3) api_console_print("%s >> array %.0f", name, result);
+    else api_console_print("%s >> %.9g", name, result);
+}
+
 int fme_console_echo(int set, int value) {   // the exe's bConsoleEcho for this thread
     uint32_t teb = rt_thread()->teb;
     if (!teb) return 0;
@@ -486,7 +565,6 @@ static int echo_log(void) {
     return on;
 }
 static char con_last[1024];
-static unsigned con_lines;
 static int
     script_echo;   // an @script test running: what it prints goes to the log   // the last console line, for the autorun's @t (game commands)
 void fme_console_line(CPU *c) {   // MenuConsole::PrintLine(fmt, va_list)
@@ -714,6 +792,8 @@ void fme_frame(CPU *c) {
     if (frame == 300) {
         void fme_compile_sources(void);
         CPU saved = *c;
+        void fme_load_native_fixes(void);
+        fme_load_native_fixes();
         fme_compile_sources();
         void fme_script_runner_init(void);
         fme_script_runner_init();   // JIP's script runner files (fme_expr.c)
@@ -1055,6 +1135,19 @@ void fme_init(void) {
             uint32_t e = FME_TABLE + i * FME_ENTRY;
             if (rds16(e + E_NPARAMS) && rds32(e + E_PARSE) == default_parse)
                 wrs32(e + E_PARSE, fme_vanilla_parser((uint16_t)(0x1000 + i)));
+        }
+    }
+    {
+        uint32_t mm_exec = rt_host_fn(menumode_exec_tramp, "fme_menumode_exec");
+        uint32_t mm_cond = rt_host_fn(menumode_cond_tramp, "fme_menumode_cond");
+        if (rds32(0x0118e318u + E_EXEC) == 0x005c4240u) {
+            wrs32(0x0118e318u + E_EXEC, mm_exec);
+            if (rds32(0x0118e318u + E_COND) == 0x0059c380u) wrs32(0x0118e318u + E_COND, mm_cond);
+        }
+        for (uint32_t i = 0; i < FME_OLD_COUNT; i++) {
+            uint32_t e = FME_TABLE + i * FME_ENTRY;
+            if (rds32(e + E_EXEC) == 0x005c4240u) wrs32(e + E_EXEC, mm_exec);
+            if (rds32(e + E_COND) == 0x0059c380u) wrs32(e + E_COND, mm_cond);
         }
     }
     uint32_t empty = FME_TABLE + FME_COUNT * FME_ENTRY;   // "" in the reserved block

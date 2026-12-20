@@ -281,8 +281,13 @@ static EV assign(Ctx *x, EV *target, EV v) {
             else
                 wrsd(target->var + 8, fme_str_new(s, x->mod));
             free(s);
-        } else if (target->vt == 3)
-            wrsd(target->var + 8, v.t == T_ARR ? v.arr : 0);
+        } else if (target->vt == 3) {
+            uint32_t old_id = (uint32_t)rdsd(target->var + 8);
+            uint32_t new_id = v.t == T_ARR ? v.arr : 0;
+            if (new_id) fme_arr_retain(new_id);
+            wrsd(target->var + 8, new_id);
+            if (old_id) fme_arr_release(old_id);
+        }
         else
             wrsd(target->var + 8, target->vt == 1 ? floor(to_num(&v)) : to_num(&v));
         break;
@@ -299,7 +304,22 @@ static EV assign(Ctx *x, EV *target, EV v) {
 
 static struct EV side;
 static int side_on, side_want;
-static uint32_t lambda_id(Ctx *x, uint32_t off, uint32_t len);
+static uint32_t lambda_id(Ctx *x, uint32_t data, uint32_t len);
+typedef struct { uint32_t data, length; } LambdaCode;
+static LambdaCode *lambda_code;
+static uint32_t ncode, capacity_code;
+uint32_t fme_store_lambda(uint32_t data, uint32_t len) {
+    if (ncode == capacity_code) {
+        if (ncode >= 65536) return 0;
+        uint32_t cap = ncode ? 2*ncode : 64;
+        LambdaCode *more = realloc(lambda_code, cap * sizeof *more);
+        if (!more) return 0;
+        lambda_code = more;
+        capacity_code = cap;
+    }
+    lambda_code[ncode] = (LambdaCode){data, len};
+    return ++ncode;
+}
 // ---- commands inside expressions ----
 static int returns_form(uint16_t op) {
     static const uint16_t v[] = {0x1025, 0x10CD, 0x10CE, 0x10CF, 0x10E8, 0x10E9, 0x1113,
@@ -596,6 +616,7 @@ static int build(Ctx *x, uint32_t off, uint32_t end, Node *nd) {   // returns th
         case 'i':
         case 'R':
         case 'G': off += 3; break;
+        case 'f':   // out-of-line lambda compiled from source
         case 'L':
         case 'l': off += 5; break;
         case 'Z': off += 9; break;
@@ -827,10 +848,17 @@ static EV eval(Ctx *x, Node *nd, int i) {
         e.t = T_EMPTY;
         return e;
     }
+    case 'f': {
+        uint32_t i;
+        memcpy(&i, p, 4);
+        if (!i || i > ncode) { fail(x, "invalid function index"); return ev_err(); }
+        LambdaCode code = lambda_code[i - 1];
+        return ev_form(lambda_id(x, code.data, code.length));
+    }
     case 'F': {
         uint32_t l;
         memcpy(&l, p, 4);
-        return ev_form(lambda_id(x, k->off + 4, l));
+        return ev_form(lambda_id(x, x->data + k->off + 4, l));
     }
     case 'R': {
         uint16_t idx;
@@ -1506,6 +1534,36 @@ int fme_c_goto(const FMECall *c, double *r) {
 #define DONE                                                                                                           \
     free_args(a, na);                                                                                                  \
     return 1
+// ShowOff compiles these parameters with the NVSE expression evaluator (one-byte count).
+double fme_cached_ini(const FMECall *, const char *, const char *, double);
+int fme_clear_ini(const char *);
+int fme_save_ini(const char *);
+int fme_showoff_read(const FMECall *c, double *r) {
+    ARGS(3, 0);
+    if (na && a[0].t == T_STR)
+        *r = fme_cached_ini(c, a[0].s, na > 1 && a[1].t == T_STR ? a[1].s : "", na > 2 ? to_num(&a[2]) : 0);
+    DONE;
+}
+int fme_showoff_string(const FMECall *c, double *r) {
+    const char *fme_cached_string(const FMECall *, const char *, const char *, const char *);
+    ARGS(3, 0);
+    const char *file = na > 1 && a[1].t == T_STR ? a[1].s : "";
+    const char *fallback = na > 2 && a[2].t == T_STR ? a[2].s : "";
+    const char *s = na && a[0].t == T_STR ? fme_cached_string(c, a[0].s, file, fallback) : fallback;
+    *r = fme_str_new(s, x.mod);
+    DONE;
+}
+int fme_showoff_clear(const FMECall *c, double *r) {
+    ARGS(2, 0);
+    if (na == 2 && a[0].t == T_STR && to_num(&a[1]) == 0) *r = fme_clear_ini(a[0].s);
+    DONE;
+}
+int fme_showoff_save(const FMECall *c, double *r) {
+    ARGS(1, 0);
+    if (na == 1 && a[0].t == T_STR) *r = fme_save_ini(a[0].s);
+    DONE;
+}
+
 static Arr *arr_of(const EV *e) {
     return e->t == T_ARR ? fme_arr(e->arr) : NULL;
 }
@@ -1959,15 +2017,15 @@ static int c_ternary(const FMECall *c, double *r) {
 #define FT_SCPT 17
 #define LAMBDA_ID 0xFE000000u
 typedef struct {
-    uint32_t parent, off, locals, script;
+    uint32_t parent, data, locals, script;
 } Lambda;
 static Lambda lambdas[65536];
 static int
     nlambdas;   // never freed: a lambda made inside a called function keeps that call's variables (long-term list)
-static uint32_t lambda_id(Ctx *x, uint32_t off, uint32_t len) {   // off: where the lambda's script data starts
+static uint32_t lambda_id(Ctx *x, uint32_t data, uint32_t len) {
     uint32_t parent = x->c->script, locals = x->c->locals;
     for (int i = 0; i < nlambdas; i++)
-        if (lambdas[i].parent == parent && lambdas[i].off == off && lambdas[i].locals == locals)
+        if (lambdas[i].parent == parent && lambdas[i].data == data && lambdas[i].locals == locals)
             return LAMBDA_ID | (uint32_t)i;
     if (nlambdas >= 65536 || !parent) return 0;
     uint32_t s = gcalloc(1, 0x54);
@@ -1977,10 +2035,10 @@ static uint32_t lambda_id(Ctx *x, uint32_t off, uint32_t len) {   // off: where 
     memcpy(gp(s + 0x18), gp(parent + 0x18), 0x14);   // the header: variable and reference counts
     wrs32(s + 0x20, len);
     wrs16(s + 0x28, 0);               // its own size; an object script (no quest timer)
-    wrs32(s + 0x30, x->data + off);   // the data stays in the parent
+    wrs32(s + 0x30, data);   // inline parent data or retained source function
     memcpy(gp(s + 0x44), gp(parent + 0x44), 8);
     memcpy(gp(s + 0x4c), gp(parent + 0x4c), 8);   // shared lists
-    lambdas[nlambdas] = (Lambda){parent, off, locals, s};
+    lambdas[nlambdas] = (Lambda){parent, data, locals, s};
     return LAMBDA_ID | (uint32_t)nlambdas++;
 }
 static uint32_t form_or_lambda(uint32_t id) {
@@ -2333,11 +2391,9 @@ static int c_pluginversion(const FMECall *c, double *r) {
             uint32_t s = c->script;
             const char *script_name = s ? fme_form_name(s) : "";
             char msg[700] = "";
-            long have = !strcasecmp(name, "nvse")               ? 0x06040090
-                        : !strcasecmp(name, "JIP LN NVSE")      ? 5730
-                        : !strcasecmp(name, "JohnnyGuitarNVSE") ? 528
-                        : !strcasecmp(name, "kNVSE")            ? 46
-                                                                : -1;
+            double fme_plugin_version(const char *);
+            long have = !strcasecmp(name, "nvse") ? 0x06040090 :
+                        !strcasecmp(name, "JIP LN NVSE") ? 5730 : (long)fme_plugin_version(name);
             if (have < 0)
                 snprintf(
                     msg, sizeof msg,
@@ -2902,6 +2958,12 @@ void fme_delayed_frame(double seconds, int menu) {
     static const int order[6] = {D_WHILE, D_WHEN, D_AFTER, D_FOR, D_PERSEC, D_FRAMES};
     for (int k = 0; k < 6; k++)
         delayed_pass(order[k], seconds, menu, paused);
+}
+static void fme_delayed_clear(void) {
+    for (int i = 0; i < ndelayed; i++)
+        for (int k = 0; k < delayed[i].na; k++)
+            ev_free(&delayed[i].args[k]);
+    ndelayed = 0;
 }
 
 // ---- arrays with functions (xNVSE's ar_Filter family), as seen on Windows ----
@@ -4237,6 +4299,7 @@ void fme_nvse_game_event(CPU *c, int which, uint32_t a, uint32_t b) {
     if (which == 0) {
         void fme_nosave_reset(void);
         fme_nosave_reset();   // ToggleDisableSaves starts over (fme_jip.c)
+        fme_delayed_clear();
     }
     if (which < 4) {
         hook_event_send(c, plain[which], NULL, 0);
@@ -4534,6 +4597,7 @@ void fme_events_on_load(void) {
     for (int i = 0; i < nhandlers; i++)
         if (handlers[i].alt) handlers[i].removed = 1;
     handlers_changed();
+    fme_delayed_clear();
 }
 
 // ---- the game's events ----
@@ -4772,7 +4836,7 @@ void fme_script_runner_init(void) {
     char dir[1200];
     DIR *d = open_dir_ci("Data/nvse/plugins/scripts", dir, sizeof dir);
     if (!d) return;
-    static const char *const ons[] = {"gr", "gl", "ng", "ln", "sg", "xm", "xg"};
+    static const char *const ons[] = {"gr", "gl", "ng", "ln", "sg", "xm", "xg", "gx"};
     struct dirent *e;
     char *names[256];
     int nn = 0;
@@ -4845,7 +4909,7 @@ static void script_runner_event(const char *event) {
                     : !strcmp(event, "exitgame")       ? "xg"
                                                        : NULL;
     if (!a || !nrunner_scripts) return;
-    const char *b = !strcmp(a, "gl") || !strcmp(a, "ng") ? "ln" : "";
+    const char *b = !strcmp(a, "gl") || !strcmp(a, "ng") ? "ln" : !strcmp(a, "xg") ? "gx" : "";
     for (int i = 0; i < nrunner_scripts; i++)
         if (!strcmp(runner_scripts[i].on, a) || !strcmp(runner_scripts[i].on, b)) {
             if (getenv("FME_EVENT_TRACE")) fx->log("script runner: %s (%s)", runner_scripts[i].name, event);
@@ -5170,4 +5234,45 @@ int fme_parse_params(CPU *c) {
     c->eax = ok;
     wrs32(offp, end);
     return 1;
+}
+
+// Expression-compiled commands used by AguaFria and Goodies.
+int fme_stew_val(const FMECall *c, double *r) {
+    double fme_tweak_value(char *);
+    ARGS(1, 0);
+    if (na == 1 && a[0].t == T_STR) *r = fme_tweak_value(a[0].s);
+    DONE;
+}
+int fme_read_json(const FMECall *c, double *r) {
+    Val fme_json_pointer(const char *, const char *, uint8_t);
+    int wanted = side_want;
+    side_want = 0;
+    ARGS(5, 0);
+    if (na && a[0].t == T_STR && (na < 3 || to_num(&a[2]) == 0)) {
+        Val v = fme_json_pointer(a[0].s, na > 1 && a[1].t == T_STR ? a[1].s : "", x.mod);
+        give(&x, r, ev_of_val(&v), wanted);
+        if (v.type == V_STR) free(v.s);
+    }
+    DONE;
+}
+int fme_list_add_array(const FMECall *c, double *r) {
+    int fme_list_add_form(uint32_t, uint32_t, int, int);
+    ARGS(4, 0);
+    *r = 0;
+    if (na >= 2 && a[0].t == T_FORM && a[1].t == T_ARR) {
+        Arr *ar = fme_arr(a[1].arr);
+        int idx = na > 2 ? (int)to_num(&a[2]) : -1;
+        int check_dup = na > 3 ? (to_num(&a[3]) != 0) : 1;
+        int added = 0;
+        uint32_t list = a[0].form ? fx->lookup_form(a[0].form) : 0;
+        for (int i = 0; list && ar && i < ar->n; i++) {
+            if (ar->el[i].v.type == V_FORM && ar->el[i].v.form) {
+                uint32_t form = fx->lookup_form(ar->el[i].v.form);
+                if (form && fme_list_add_form(list, form, idx >= 0 ? idx + added : -1, check_dup) >= 0)
+                    added++;
+            }
+        }
+        *r = added;
+    }
+    DONE;
 }

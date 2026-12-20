@@ -120,6 +120,12 @@ static int c_list_add(const FMECall *c, double *r) {
     if (l && a[1].u) *r = ladd(l, a[1].u, a[2].type != FME_PARAM_ABSENT ? (int)num(&a[2]) : -1);
     return 1;
 }
+int fme_list_add_form(uint32_t list, uint32_t form, int index, int check_dup) {
+    uint32_t l = flst(list);
+    if (!l || !form) return -1;
+    if (check_dup && lindex(l, form) >= 0) return -1;
+    return ladd(l, form, index);
+}
 static int c_list_addref(const FMECall *c, double *r) {
     A(2) uint32_t l = flst(a[0].u);
     *r = -1;
@@ -264,16 +270,17 @@ static int c_getaltcontrol(const FMECall *c, double *r) {
     *r = m == 0xff ? -1 : 256 + m;
     return 1;
 }
-static int c_iscontrolpressed(const FMECall *c, double *r) {
-    A(2) int ctl = (int)num(&a[0]);
+int fme_control_pressed(int ctl) {
+    if (!fx) fx = fme_api();
     uint32_t cs = controls();
-    if (!cs || ctl < 0 || ctl > 30) return 1;
+    if (!cs || ctl < 0 || ctl > 30) return 0;
     uint32_t ua[2] = {(uint32_t)ctl, 0};
-    *r = (int32_t)fx->call_this(FNV_USER_ACTION, cs, 2, ua) > 0;
-    if (!*r) {
-        int k = bind_of(ctl, 0);
-        if (k != 0xff && fme_key_down(k)) *r = 1;
-    }   // keys the autorun holds
+    if ((int32_t)fx->call_this(FNV_USER_ACTION, cs, 2, ua) > 0) return 1;
+    int k = bind_of(ctl, 0);
+    return k != 0xff && fme_key_down(k);
+}
+static int c_iscontrolpressed(const FMECall *c, double *r) {
+    A(2) *r = fme_control_pressed((int)num(&a[0]));
     return 1;
 }
 static int c_disablecontrol(const FMECall *c, double *r) {
