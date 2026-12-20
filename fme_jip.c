@@ -33,6 +33,7 @@ int rt_dinput_key_down(int dik);
 uint32_t fme_str_new(const char *s, uint8_t mod);
 int fme_command_entry(uint16_t op, uint32_t *params, uint32_t *exec);
 static const FMEInterface *fx;
+#define FORM_TYPE(f) rds8((f) + 4)
 #define FORM_ID(f) rds32((f) + 0xc)
 static uint8_t mod_of(const FMECall *c) {
     return c->script ? (uint8_t)(FORM_ID(c->script) >> 24) : 0xff;
@@ -804,7 +805,8 @@ static int c_renderupdate(const FMECall *c, double *r) {
 #define FNV_TILE_MENU 0x00a03c90u       // Tile::GetMenu (thiscall)
 #define FNV_MENU_TEMPLATE 0x00a1ddb0u   // Menu::RenderTemplate(parent, name, last) (thiscall): the new tile
 #define FNV_TILE_FADE 0x00a07c60u       // Tile::AddFadeControl(trait, start, end, seconds, type) (thiscall)
-#define FNV_STRING_SET 0x004037f0u      // BSString::Set(text, capacity) (thiscall); a tile's name is at +0x20
+#define FNV_STRING_SET 0x004037f0u
+#define FNV_BSSTRING_SET FNV_STRING_SET      // BSString::Set(text, capacity) (thiscall); a tile's name is at +0x20
 int fme_format(char *out, size_t n, const char *fmt, const FMEArg *args, int nargs);
 uint32_t fme_ui_tile(const char *path);   // fme_nvse_ui.c
 static uint32_t ui_tile(const char *path) {
